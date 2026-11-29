@@ -50,7 +50,7 @@ pub use runner::*;
 #[cfg(target_os = "android")]
 pub mod android;
 
-fn platform_instance_descriptor(
+pub(crate) fn platform_instance_descriptor(
     descriptor: wgpu::InstanceDescriptor,
 ) -> wgpu::InstanceDescriptor {
     #[cfg(target_os = "windows")]
@@ -61,10 +61,53 @@ fn platform_instance_descriptor(
         }
         descriptor
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "android")]
+    {
+        let mut descriptor = descriptor;
+        descriptor.backends = wgpu::Backends::VULKAN;
+        descriptor
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "android")))]
     {
         descriptor
     }
+}
+
+pub(crate) async fn request_adapter_and_device(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    power_preference: wgpu::PowerPreference,
+    required_features: wgpu::Features,
+    required_limits: wgpu::Limits,
+    label: &str,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference,
+            compatible_surface: surface,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|e| format!("request_adapter: {e}"))?;
+    let info = adapter.get_info();
+    log::info!(
+        "GPU: {} ({:?}, {:?})",
+        info.name,
+        info.device_type,
+        info.backend
+    );
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some(label),
+            required_features,
+            required_limits,
+            memory_hints: wgpu::MemoryHints::default(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("request_device: {e}"))?;
+    Ok((adapter, device, queue))
 }
 
 #[cfg(not(target_os = "android"))]

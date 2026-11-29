@@ -174,33 +174,15 @@ async fn build_ctx(
     let surface = instance
         .create_surface(window.clone())
         .map_err(|e| format!("create_surface: {e}"))?;
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: opts.power_preference,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        })
-        .await
-        .map_err(|e| format!("request_adapter: {e}"))?;
-    let info = adapter.get_info();
-    log::info!(
-        "GPU: {} ({:?}, {:?})",
-        info.name,
-        info.device_type,
-        info.backend
-    );
-
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("chad-device"),
-            required_features: opts.features,
-            required_limits: opts.limits,
-            memory_hints: wgpu::MemoryHints::default(),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("request_device: {e}"))?;
+    let (adapter, device, queue) = crate::request_adapter_and_device(
+        &instance,
+        Some(&surface),
+        opts.power_preference,
+        opts.features,
+        opts.limits,
+        "chad-device",
+    )
+    .await?;
 
     let caps = surface.get_capabilities(&adapter);
     let base_format = caps
@@ -409,6 +391,7 @@ impl<G: ChadApp> Runner<G> {
                     ..Default::default()
                 });
                 state.game.frame(&mut state.ctx, &view);
+                state.ctx.window.pre_present_notify();
                 state.ctx.queue.present(frame);
                 #[cfg(target_arch = "wasm32")]
                 if state.ctx.frame_index == 0 {

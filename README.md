@@ -95,7 +95,7 @@ Implement `chad::android::App` and export the bridge once from the Android `cdyl
 chad::android_activity_entry!(MyApp, chad::android::Config::default());
 ```
 
-Package the three Java sources under `android/java/org/rustwindowing/winit` and name
+Package the Java sources under `android/java/org/rustwindowing/winit` and name
 `org.rustwindowing.winit.WinitActivity` in the manifest. The Java Activity owns lifecycle, a
 `SurfaceView`, Choreographer scheduling, Back dispatch, pointer history/timestamps, keyboard
 dispatch, insets, and a real `InputConnection`.
@@ -115,8 +115,7 @@ A session ID rejects obsolete `InputConnection` instances.
   returns, preventing same-thread nested mutable reentry.
 - Presentation defaults to `AutoVsync` with a one-frame latency hint.
 
-This path is intentionally experimental. Native context menus, selection haptics, task-backgrounding,
-and full IME cursor geometry are still being wired.
+This path is intentionally experimental while Android runs on the `winit-android-support` fork.
 
 ## What you get
 

@@ -36,6 +36,8 @@ pub struct Config {
     pub desired_maximum_frame_latency: u32,
     /// Continuous for games; OnDemand redraws on input or `window.request_redraw()`.
     pub redraw: crate::RedrawMode,
+    /// Largest dt the app will observe (stalls, debugger pauses). Seconds.
+    pub max_dt: f32,
 }
 
 impl Default for Config {
@@ -46,6 +48,7 @@ impl Default for Config {
             present_mode: wgpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 1,
             redraw: crate::RedrawMode::Continuous,
+            max_dt: 0.1,
         }
     }
 }
@@ -278,6 +281,7 @@ struct State<G> {
     adapter: wgpu::Adapter,
     surface: Option<wgpu::Surface<'static>>,
     surface_config: wgpu::SurfaceConfiguration,
+    surface_dirty: bool,
     start: Instant,
     last: Instant,
 }
@@ -298,6 +302,7 @@ impl<G: App> State<G> {
         surface.configure(&self.ctx.device, &self.surface_config);
         self.ctx.size = (self.surface_config.width, self.surface_config.height);
         self.surface = Some(surface);
+        self.surface_dirty = false;
         self.last = Instant::now();
         self.ctx.dt = 0.0;
         self.ctx.elapsed = (self.last - self.start).as_secs_f32();
@@ -364,34 +369,24 @@ impl<G: App + 'static> ApplicationHandler for Runner<G> {
                     .create_window(winit::window::WindowAttributes::default())
                     .map_err(|error| format!("Android window: {error}"))?,
             );
-            let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle_from_env(
-                Box::new(window.clone()),
+            let descriptor = crate::platform_instance_descriptor(
+                wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+                    window.clone(),
+                )),
             );
-            descriptor.backends = wgpu::Backends::VULKAN;
             let instance = wgpu::Instance::new(descriptor);
             let surface = instance
                 .create_surface(window.clone())
                 .map_err(|error| format!("Android surface: {error}"))?;
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: Some(&surface),
-                    force_fallback_adapter: false,
-                    apply_limit_buckets: false,
-                })
-                .await
-                .map_err(|error| format!("Android Vulkan adapter: {error}"))?;
-            let info = adapter.get_info();
-            log::info!("Android GPU: {} ({:?})", info.name, info.backend);
-            let (device, queue) = adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    label: Some("chad-android-device"),
-                    required_features: self.config.device_features,
-                    required_limits: self.config.device_limits.clone(),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|error| format!("Android GPU requirements: {error}"))?;
+            let (adapter, device, queue) = crate::request_adapter_and_device(
+                &instance,
+                Some(&surface),
+                wgpu::PowerPreference::HighPerformance,
+                self.config.device_features,
+                self.config.device_limits.clone(),
+                "chad-android-device",
+            )
+            .await?;
             let caps = surface.get_capabilities(&adapter);
             let format = caps
                 .formats
@@ -449,6 +444,7 @@ impl<G: App + 'static> ApplicationHandler for Runner<G> {
                 adapter,
                 surface: Some(surface),
                 surface_config,
+                surface_dirty: false,
                 start: now,
                 last: now,
             })
@@ -505,6 +501,7 @@ impl<G: App + 'static> ApplicationHandler for Runner<G> {
                     state.surface_config.width = size.width;
                     state.surface_config.height = size.height;
                     surface.configure(&state.ctx.device, &state.surface_config);
+                    state.surface_dirty = false;
                     state.ctx.size = (size.width, size.height);
                     state.refresh_mobile_viewport();
                     state.ctx.window.request_redraw();
@@ -519,7 +516,7 @@ impl<G: App + 'static> ApplicationHandler for Runner<G> {
                     return;
                 }
                 let now = Instant::now();
-                state.ctx.dt = (now - state.last).as_secs_f32();
+                state.ctx.dt = (now - state.last).as_secs_f32().min(self.config.max_dt);
                 state.ctx.elapsed = (now - state.start).as_secs_f32();
                 state.last = now;
                 state.refresh_mobile_viewport();
@@ -529,14 +526,21 @@ impl<G: App + 'static> ApplicationHandler for Runner<G> {
                     return;
                 }
                 let surface = state.surface.as_ref().unwrap();
+                if state.surface_dirty {
+                    state.surface_config.width = size.width;
+                    state.surface_config.height = size.height;
+                    surface.configure(&state.ctx.device, &state.surface_config);
+                    state.ctx.size = (size.width, size.height);
+                    state.surface_dirty = false;
+                }
                 let frame = match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
-                    wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
+                    wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                        state.surface_dirty = true;
+                        Some(frame)
+                    },
                     wgpu::CurrentSurfaceTexture::Outdated => {
-                        state.surface_config.width = size.width;
-                        state.surface_config.height = size.height;
-                        surface.configure(&state.ctx.device, &state.surface_config);
-                        state.ctx.size = (size.width, size.height);
+                        state.surface_dirty = true;
                         None
                     },
                     wgpu::CurrentSurfaceTexture::Lost => {
@@ -601,7 +605,7 @@ impl<G: App + 'static> ApplicationHandler for Runner<G> {
 
     fn text_input_request(
         &mut self,
-        _event_loop: &dyn ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         _window_id: winit::window::WindowId,
         session_id: TextInputSessionId,
         request: TextInputRequest,
@@ -609,18 +613,26 @@ impl<G: App + 'static> ApplicationHandler for Runner<G> {
         let Some(state) = &mut self.state else {
             return TextInputResponse::Unsupported;
         };
-        state.game.text_input_request(&mut state.ctx, session_id, request)
+        let response = state.game.text_input_request(&mut state.ctx, session_id, request);
+        if state.ctx.exit {
+            event_loop.exit();
+        }
+        response
     }
 
     fn back_requested(
         &mut self,
-        _event_loop: &dyn ActiveEventLoop,
+        event_loop: &dyn ActiveEventLoop,
         _window_id: winit::window::WindowId,
     ) -> BackResponse {
         let Some(state) = &mut self.state else {
             return BackResponse::SystemDefault;
         };
-        if state.game.back_requested(&mut state.ctx) {
+        let handled = state.game.back_requested(&mut state.ctx);
+        if state.ctx.exit {
+            event_loop.exit();
+        }
+        if handled {
             BackResponse::Handled
         } else {
             BackResponse::SystemDefault

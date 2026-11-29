@@ -28,46 +28,34 @@ impl HeadlessCtx {
     /// limits, then create one RGBA8 sRGB render target. Other `Config` fields
     /// do not affect this windowless, caller-driven context.
     pub fn new(config: &Config) -> Result<Self, String> {
-        pollster::block_on(Self::request(config))
-    }
-
-    async fn request(config: &Config) -> Result<Self, String> {
-        let descriptor = crate::platform_instance_descriptor(
-            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-        );
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: config.power_preference,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
+        pollster::block_on(async {
+            let descriptor = crate::platform_instance_descriptor(
+                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+            );
+            let instance = wgpu::Instance::new(descriptor);
+            let (_adapter, device, queue) = crate::request_adapter_and_device(
+                &instance,
+                None,
+                config.power_preference,
+                config.device_features,
+                config.device_limits.clone(),
+                "chad-headless-device",
+            )
+            .await?;
+            let size = clamped_size(config.size);
+            let (texture, view) = create_target(&device, size);
+            Ok(Self {
+                device,
+                queue,
+                surface_format: HEADLESS_FORMAT,
+                texture,
+                view,
+                size,
+                dt: 0.0,
+                elapsed: 0.0,
+                frame_index: 0,
+                alpha: 1.0,
             })
-            .await
-            .map_err(|error| format!("request headless adapter: {error}"))?;
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("chad-headless-device"),
-                required_features: config.device_features,
-                required_limits: config.device_limits.clone(),
-                memory_hints: wgpu::MemoryHints::default(),
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| format!("request headless device: {error}"))?;
-        let size = clamped_size(config.size);
-        let (texture, view) = create_target(&device, size);
-        Ok(Self {
-            device,
-            queue,
-            surface_format: HEADLESS_FORMAT,
-            texture,
-            view,
-            size,
-            dt: 0.0,
-            elapsed: 0.0,
-            frame_index: 0,
-            alpha: 1.0,
         })
     }
 

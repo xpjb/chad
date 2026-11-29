@@ -33,6 +33,11 @@ jobs:
           targets: aarch64-linux-android
       - run: cargo check --locked --lib --target aarch64-linux-android
       - run: cargo check --locked --example android_java --target aarch64-linux-android
+      - name: Verify vendored Java matches winit-android
+        run: |
+          winit_android_dir=$(cargo metadata --format-version 1 --filter-platform aarch64-linux-android \
+            | python3 -c 'import json,os,sys; pkgs=json.load(sys.stdin)["packages"]; print(os.path.dirname(next(p["manifest_path"] for p in pkgs if p["name"]=="winit-android")))')
+          diff -ru "$winit_android_dir/java" android/java
       - run: |
           mkdir -p "$RUNNER_TEMP/chad-java"
           javac -source 8 -target 8 -Xlint:-options \

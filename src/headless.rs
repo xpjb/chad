@@ -24,10 +24,18 @@ pub struct HeadlessCtx {
 }
 
 impl HeadlessCtx {
-    /// Request a GPU using `config`'s size, power preference, features, and
-    /// limits, then create one RGBA8 sRGB render target. Other `Config` fields
-    /// do not affect this windowless, caller-driven context.
-    pub fn new(config: &Config) -> Result<Self, String> {
+    /// Create a default offscreen GPU context with an RGBA8 sRGB target of
+    /// `(width, height)` physical pixels. Zero dimensions are clamped to one.
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        Self::with_config(&Config {
+            size: (width, height),
+            ..Default::default()
+        })
+    }
+
+    /// Request a GPU using `config`'s size (physical pixels), power preference,
+    /// features, and limits, then create one RGBA8 sRGB render target.
+    pub fn with_config(config: &Config) -> Result<Self, String> {
         pollster::block_on(async {
             let descriptor = crate::platform_instance_descriptor(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),

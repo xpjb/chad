@@ -14,7 +14,7 @@ pub enum Timestep {
 pub enum RedrawMode {
     /// Redraw continuously (games). vsync/`max_fps` set the pace.
     Continuous,
-    /// Redraw only on events or `ctx.request_redraw()` (tools).
+    /// Redraw only on `ctx.request_redraw()` or `Waker::wake()` (tools).
     OnDemand,
 }
 
@@ -28,7 +28,7 @@ pub struct AppIcon {
 
 pub struct Config {
     pub title: String,
-    /// Initial inner size, logical pixels.
+    /// Initial surface size in logical pixels on desktop/web. Ignored on Android.
     pub size: (u32, u32),
     pub resizable: bool,
     pub icon: Option<AppIcon>,
@@ -42,26 +42,24 @@ pub struct Config {
     /// texture and presenting it. `1` prioritizes latency; higher values allow
     /// more CPU/GPU overlap. Backends may clamp this hint to their supported range.
     pub desired_maximum_frame_latency: u32,
-    /// Hybrid sleep/spin frame limiter; mostly for vsync-off, menus, and battery.
+    /// Hybrid sleep/spin frame limiter on desktop; mostly for vsync-off, menus, and battery.
     pub max_fps: Option<u32>,
     pub timestep: Timestep,
     pub redraw: RedrawMode,
-    /// Largest dt the game will ever observe (debugger pauses, lid closes,
-    /// first frame). Seconds.
+    /// Largest dt the app will observe (debugger pauses, lid closes, stalls). Seconds.
     pub max_dt: f32,
 
     pub power_preference: wgpu::PowerPreference,
-    /// Configurable so a game needing e.g. push constants doesn't fork the runner.
+    /// Configurable so an app needing e.g. push constants doesn't fork the runner.
     pub device_features: wgpu::Features,
     pub device_limits: wgpu::Limits,
 
-    /// Native crash-log path. `None` disables the native panic hook. Ignored
-    /// on Web, where a console panic hook is always installed.
+    /// Desktop crash-log path. `None` disables the native panic hook. Ignored
+    /// on Web and Android.
     pub crash_log: Option<PathBuf>,
-    /// Install the default logger: `env_logger` on native, `console_log` on Web.
+    /// Install the default logger: `env_logger` on native/Android, `console_log` on Web.
     pub init_logging: bool,
-    /// Keep `update` ticking on a timer while minimized (multiplayer clients
-    /// want true, single-player pause wants false).
+    /// Keep `update` ticking on a timer while minimized on desktop.
     pub update_while_minimized: bool,
 }
 
@@ -81,6 +79,9 @@ impl Default for Config {
             max_dt: 0.1,
             power_preference: wgpu::PowerPreference::HighPerformance,
             device_features: wgpu::Features::empty(),
+            #[cfg(target_os = "android")]
+            device_limits: wgpu::Limits::downlevel_defaults(),
+            #[cfg(not(target_os = "android"))]
             device_limits: wgpu::Limits::default(),
             crash_log: Some("crash.log".into()),
             init_logging: true,
@@ -89,7 +90,6 @@ impl Default for Config {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 impl Config {
     pub(crate) fn initial_present_mode(&self) -> wgpu::PresentMode {
         self.present_mode.unwrap_or(if self.vsync {

@@ -1,6 +1,6 @@
 [package]
 name = "chad"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Thin platform layer for games: owns the winit event loop, window, wgpu init, surface lifecycle, and frame timing; exposes winit and wgpu raw."
@@ -22,7 +22,7 @@ pollster = "0.4"
 env_logger = "0.11"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-winit = "0.30"
+winit = { git = "https://github.com/xpjb/winit-android-support.git", rev = "350d42a800011957fe80e4e5c2cb19a43740109a" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 winit_android_support = { package = "winit-android", git = "https://github.com/xpjb/winit-android-support.git", rev = "350d42a800011957fe80e4e5c2cb19a43740109a", default-features = false, features = ["java-activity"] }

@@ -78,7 +78,7 @@ impl Clock {
     }
 }
 
-impl ChadApp for Clock {
+impl Clock {
     fn init(ctx: &mut Ctx) -> Result<Self, String> {
         #[cfg(not(target_arch = "wasm32"))]
         let clock = Self::new(ctx);
@@ -101,7 +101,9 @@ impl ChadApp for Clock {
         }
         Ok(clock)
     }
+}
 
+impl ChadApp for Clock {
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         if let WindowEvent::CloseRequested = event {
             ctx.exit();
@@ -140,11 +142,7 @@ fn icon() -> AppIcon {
 #[cfg(not(target_arch = "wasm32"))]
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const ELAPSED: f32 = 75.0;
-    let config = Config {
-        size: (854, 480),
-        ..Default::default()
-    };
-    let ctx = chad::HeadlessCtx::new(&config)?;
+    let ctx = chad::HeadlessCtx::new(854, 480)?;
     let clock = Clock::new(&ctx);
     clock.render(&ctx, ctx.view(), ELAPSED);
     let rgba = ctx.read_rgba8()?;
@@ -163,7 +161,7 @@ fn main() {
         icon: Some(icon()),
         ..Default::default()
     };
-    if let Err(e) = chad::run::<Clock>(config) {
+    if let Err(e) = chad::run(config, Clock::init) {
         eprintln!("{e}");
     }
 }

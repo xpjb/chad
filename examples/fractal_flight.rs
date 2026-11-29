@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use chad::winit::event::{DeviceEvent, MouseButton, WindowEvent};
+use chad::winit::event::{ButtonSource, DeviceEvent, MouseButton, WindowEvent};
 use chad::winit::keyboard::{KeyCode, PhysicalKey};
 use chad::winit::window::CursorGrabMode;
 use chad::{ChadApp, Config, Ctx, RenderContext, wgpu};
@@ -167,18 +167,14 @@ impl FractalFlight {
 }
 
 impl ChadApp for FractalFlight {
-    fn init(ctx: &mut Ctx) -> Result<Self, String> {
-        Ok(Self::new(ctx))
-    }
-
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         match event {
             WindowEvent::CloseRequested => ctx.exit(),
             WindowEvent::Focused(false) => self.set_grab(ctx, false),
-            WindowEvent::Resized(_) => self.remake_offscreen(ctx),
-            WindowEvent::MouseInput {
+            WindowEvent::SurfaceResized(_) => self.remake_offscreen(ctx),
+            WindowEvent::PointerButton {
                 state,
-                button: MouseButton::Left,
+                button: ButtonSource::Mouse(MouseButton::Left),
                 ..
             } if state.is_pressed() && !self.grabbed => {
                 self.set_grab(ctx, true);
@@ -212,7 +208,7 @@ impl ChadApp for FractalFlight {
         if !self.grabbed {
             return;
         }
-        if let DeviceEvent::MouseMotion { delta } = event {
+        if let DeviceEvent::PointerMotion { delta } = event {
             self.yaw += delta.0 as f32 * 0.002;
             self.pitch = (self.pitch - delta.1 as f32 * 0.002).clamp(-1.5, 1.5);
         }
@@ -284,12 +280,7 @@ impl ChadApp for FractalFlight {
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const SIZE: (u32, u32) = (854, 480);
     const ELAPSED: f32 = 4.0;
-    let config = Config {
-        size: SIZE,
-        init_logging: false,
-        ..Default::default()
-    };
-    let ctx = chad::HeadlessCtx::new(&config)?;
+    let ctx = chad::HeadlessCtx::new(SIZE.0, SIZE.1)?;
     let mut flight = FractalFlight::new(&ctx);
     flight.pos = [-2.0 * WORLD_SCALE, -1.6 * WORLD_SCALE, -1.44 * WORLD_SCALE];
     flight.yaw = 0.35;
@@ -309,7 +300,7 @@ fn main() {
     if common::run_screenshot(screenshot) {
         return;
     }
-    if let Err(e) = chad::run::<FractalFlight>(config) {
+    if let Err(e) = chad::run(config, |ctx| Ok(FractalFlight::new(ctx))) {
         eprintln!("{e}");
     }
 }

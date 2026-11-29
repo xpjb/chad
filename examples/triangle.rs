@@ -94,10 +94,6 @@ impl Triangle {
 }
 
 impl ChadApp for Triangle {
-    fn init(ctx: &mut Ctx) -> Result<Self, String> {
-        Ok(Self::new(ctx))
-    }
-
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         if let WindowEvent::CloseRequested = event {
             ctx.exit();
@@ -114,11 +110,7 @@ impl ChadApp for Triangle {
 #[cfg(not(target_arch = "wasm32"))]
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const SIZE: (u32, u32) = (854, 480);
-    let config = Config {
-        size: SIZE,
-        ..Default::default()
-    };
-    let ctx = chad::HeadlessCtx::new(&config)?;
+    let ctx = chad::HeadlessCtx::new(SIZE.0, SIZE.1)?;
     let triangle = Triangle::new(&ctx);
     triangle.render(&ctx, ctx.view());
     let rgba = ctx.read_rgba8()?;
@@ -134,7 +126,7 @@ fn main() {
     if common::run_screenshot(screenshot) {
         return;
     }
-    if let Err(e) = chad::run::<Triangle>(config) {
+    if let Err(e) = chad::run(config, |ctx| Ok(Triangle::new(ctx))) {
         eprintln!("{e}");
     }
 }

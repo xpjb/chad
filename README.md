@@ -4,7 +4,7 @@ A thin platform layer for games and apps on **winit + wgpu**. Not an engine.
 
 **Desktop · WebGPU · Android (Java UI Looper + Vulkan)**
 
-> **Re-exports winit `0.30` + wgpu `30`** as `chad::winit` / `chad::wgpu` — write against those, don't add your own. See [Versioning](#versioning).
+> **Re-exports winit `0.31` (via `winit-android-support`) + wgpu `30`** as `chad::winit` / `chad::wgpu` — write against those, don't add your own. See [Versioning](#versioning).
 
 chad owns the part of every winit+wgpu project that is ugly, subtle, and
 identical across projects — the event loop, window creation, GPU init
@@ -24,10 +24,6 @@ use chad::winit::event::WindowEvent;
 struct Game;
 
 impl ChadApp for Game {
-    fn init(ctx: &mut Ctx) -> Result<Self, String> {
-        // ctx.device / ctx.queue / ctx.surface_format: build your pipelines here
-        Ok(Game)
-    }
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         if let WindowEvent::CloseRequested = event {
             ctx.exit(); // chad never exits on its own
@@ -42,7 +38,10 @@ impl ChadApp for Game {
 }
 
 fn main() {
-    chad::run::<Game>(Config::default()).unwrap();
+    chad::run(Config::default(), |ctx| {
+        // ctx.device / ctx.queue / ctx.surface_format: build your pipelines here
+        Ok(Game)
+    }).unwrap();
 }
 ```
 
@@ -69,11 +68,7 @@ fn draw(ctx: &impl chad::RenderContext, view: &chad::wgpu::TextureView) {
     // Build/encode/submit raw wgpu work through ctx.device() and ctx.queue().
 }
 
-let config = chad::Config {
-    size: (1280, 720),
-    ..Default::default()
-};
-let ctx = chad::HeadlessCtx::new(&config)?;
+let ctx = chad::HeadlessCtx::new(1280, 720)?;
 draw(&ctx, ctx.view());
 let rgba = ctx.read_rgba8()?;
 ```
@@ -85,14 +80,13 @@ same rendering code. Regenerate every committed example preview with
 
 ## Android
 
-This experimental branch uses the current-git `winit-android-support` fork and a regular Java
-`Activity`. Android's UI Looper owns dispatch; Rust receives bounded JNI callbacks instead of
-running a `NativeActivity` worker-thread event loop.
+Android shares the same `ChadApp`, `Ctx`, `Config`, and `winit 0.31` types as Desktop and Web,
+driven by a regular Java `Activity` UI Looper instead of a `NativeActivity` worker thread.
 
-Implement `chad::android::App` and export the bridge once from the Android `cdylib`:
+Implement `ChadApp` and export the JNI bridge once from the Android `cdylib`:
 
 ```rust,ignore
-chad::android_activity_entry!(MyApp, chad::android::Config::default());
+chad::android_entry!(MyApp, chad::Config::default(), |ctx| MyApp::new(ctx));
 ```
 
 Package the Java sources under `android/java/org/rustwindowing/winit` and name
@@ -100,22 +94,17 @@ Package the Java sources under `android/java/org/rustwindowing/winit` and name
 `SurfaceView`, Choreographer scheduling, Back dispatch, pointer history/timestamps, keyboard
 dispatch, insets, and a real `InputConnection`.
 
-Text input no longer uses a transparent `EditText`, a bounded Java mirror, per-edit generations, or
-per-frame surrounding-text copies. `Ctx::set_text_input` configures focus and IME options; Android
-then synchronously calls `App::text_input_request` to read or mutate the application's real document.
-Text-service coordinates are UTF-16 code units, matching Android and Ropey's UTF-16 conversion APIs.
-A session ID rejects obsolete `InputConnection` instances.
+`Ctx::set_text_input` configures focus and IME options using `chad::android::TextInputConfig`;
+Android synchronously calls `ChadApp::text_input_request` to read or mutate the application's
+document. `Ctx::files_dir()` exposes the Activity's private persistent storage directory.
 
-- `init` runs after the first Android Surface and GPU are ready.
-- `resumed` follows init and each surface recreation.
-- `suspended` runs after the WGPU surface is dropped and before Java releases its Surface.
+- `resumed` follows initialization and each surface recreation.
+- `suspended` runs after the wgpu surface is dropped and before Java releases its Surface.
 - Updates, rendering, input, and text callbacks are serialized on the Java UI thread. They must stay
   short; persistence and other blocking work belong on background workers.
 - Window/platform operations are queued by Rust and applied only after the originating JNI callback
   returns, preventing same-thread nested mutable reentry.
 - Presentation defaults to `AutoVsync` with a one-frame latency hint.
-
-This path is intentionally experimental while Android runs on the `winit-android-support` fork.
 
 ## What you get
 
@@ -164,7 +153,7 @@ wasm-bindgen = "0.2"
 
 ```rust
 pub fn run() -> Result<(), String> {
-    chad::run::<Game>(Config::default())
+    chad::run(Config::default(), |ctx| Ok(Game::new(ctx)))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -229,8 +218,8 @@ to the browser console. WebGPU only; there is no WebGL fallback.
 
 Because `winit` and `wgpu` are re-exported, their major versions are part of
 chad's public API: a release that bumps either is a breaking release of chad.
-Currently winit 0.30, wgpu 30 (for winit, `0.30` *is* the major under pre-1.0
-semver). Reach them through `chad::winit` / `chad::wgpu`, never your own dep.
+Currently winit 0.31 (via `winit-android-support`) and wgpu 30. Reach them
+through `chad::winit` / `chad::wgpu`, never your own dep.
 
 ## License
 

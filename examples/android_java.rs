@@ -1,20 +1,16 @@
 #[cfg(target_os = "android")]
-use chad::android::{App, Config, Ctx};
+use chad::android::MobileViewport;
 #[cfg(target_os = "android")]
-use chad::{MobileEvent, wgpu, winit};
+use chad::{ChadApp, Config, Ctx, wgpu, winit};
 
 #[cfg(target_os = "android")]
 struct AndroidExample;
 
 #[cfg(target_os = "android")]
-impl App for AndroidExample {
-    fn init(_ctx: &mut Ctx) -> Result<Self, String> {
-        Ok(Self)
-    }
-
+impl ChadApp for AndroidExample {
     fn event(&mut self, _ctx: &mut Ctx, _event: &winit::event::WindowEvent) {}
 
-    fn mobile_event(&mut self, _ctx: &mut Ctx, _event: MobileEvent) {}
+    fn viewport_changed(&mut self, _ctx: &mut Ctx, _viewport: MobileViewport) {}
 
     fn update(&mut self, _ctx: &mut Ctx) {}
 
@@ -22,6 +18,6 @@ impl App for AndroidExample {
 }
 
 #[cfg(target_os = "android")]
-chad::android_activity_entry!(AndroidExample, Config::default());
+chad::android_entry!(AndroidExample, Config::default(), |_ctx| Ok(AndroidExample));
 
 fn main() {}

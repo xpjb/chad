@@ -1,77 +1,46 @@
-use crate::*;
+use crate::winit::application::ApplicationHandler;
+use crate::winit::event::{DeviceEvent, DeviceId, WindowEvent};
+use crate::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use crate::winit::window::{Window, WindowAttributes, WindowId};
+use crate::{ChadApp, Config, Ctx, RedrawMode, Timestep, wgpu};
+#[cfg(not(target_os = "android"))]
+use std::{cell::Cell, rc::Rc};
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::time::Duration;
 use web_time::Instant;
-use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::window::Window;
 
-#[cfg(target_arch = "wasm32")]
-use std::{cell::Cell, rc::Rc};
+#[cfg(target_os = "android")]
+use crate::android::{MobileViewport, PhysicalRect};
+#[cfg(target_os = "android")]
+use crate::winit::application::BackResponse;
+#[cfg(target_os = "android")]
+use crate::winit::text_input::{TextInputRequest, TextInputResponse, TextInputSessionId};
+#[cfg(target_os = "android")]
+use std::path::PathBuf;
+#[cfg(target_os = "android")]
+use winit_android_support::java_activity::{
+    ActiveEventLoopExtJavaActivity, WindowExtJavaActivity,
+};
 
-/// Hybrid sleep + spin-wait until `target` (from gnomes/engine).
-#[cfg(not(target_arch = "wasm32"))]
-fn sleep_until(target: Instant) {
-    let remaining = target.duration_since(Instant::now());
-    let sleep_overhead = Duration::from_micros(500);
-    let min_useful_sleep = Duration::from_micros(500);
-    let just_go = Duration::from_micros(100);
+type InitFn<G> = Box<dyn FnOnce(&mut Ctx) -> Result<G, String>>;
 
-    if remaining > sleep_overhead + min_useful_sleep {
-        std::thread::sleep(remaining - sleep_overhead);
-    }
-
-    while target.duration_since(Instant::now()) > just_go {
-        std::hint::spin_loop();
-    }
-}
-
-/// Run the app. Owns the event loop, window, GPU init, surface lifecycle, and
-/// frame loop; returns when the game calls `ctx.exit()` (or init fails).
+/// Run the app on Desktop or Web. Owns the event loop, window, GPU init,
+/// surface lifecycle, and frame loop; returns when the app calls `ctx.exit()`
+/// (or init fails).
 ///
 /// On wasm this hands control to the browser and returns immediately; GPU init
 /// runs as a spawned future (the browser forbids blocking the main thread) and
-/// the game's `init` fires when it completes. A `chad-ready` event is dispatched
-/// on `window` after the first frame is presented.
-pub fn run<G: ChadApp + 'static>(config: Config) -> Result<(), String> {
-    init_logging_and_panic_hook(&config);
-    let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
-    let proxy = event_loop.create_proxy();
-    let runner = Runner::<G> {
-        config,
-        proxy,
-        state: None,
-        init_error: None,
-        #[cfg(target_arch = "wasm32")]
-        pending_ctx: Rc::new(Cell::new(None)),
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut runner = runner;
-        event_loop
-            .run_app(&mut runner)
-            .map_err(|e| format!("event loop: {e}"))?;
-        match runner.init_error {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        use winit::platform::web::EventLoopExtWebSys;
-        event_loop.spawn_app(runner);
-        Ok(())
-    }
-}
-
-fn init_logging_and_panic_hook(config: &Config) {
+/// `init` fires when it completes. A `chad-ready` event is dispatched on
+/// `window` after the first frame is presented.
+#[cfg(not(target_os = "android"))]
+pub fn run<G: ChadApp + 'static>(
+    config: Config,
+    init: impl FnOnce(&mut Ctx) -> Result<G, String> + 'static,
+) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if config.init_logging {
-            // Quiet wgpu internals by default (the Vulkan loader alone is
-            // hundreds of lines at info); RUST_LOG overrides.
             let _ = env_logger::Builder::from_env(
                 env_logger::Env::default()
                     .default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
@@ -94,10 +63,33 @@ fn init_logging_and_panic_hook(config: &Config) {
         }
         console_error_panic_hook::set_once();
     }
+
+    let event_loop =
+        crate::winit::event_loop::EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let init_error = Rc::new(Cell::new(None));
+    let runner = Runner::<G> {
+        config,
+        init: Some(Box::new(init)),
+        state: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        init_error: init_error.clone(),
+        #[cfg(target_arch = "wasm32")]
+        pending_gpu: Rc::new(Cell::new(None)),
+        #[cfg(target_arch = "wasm32")]
+        init_started: false,
+    };
+    event_loop
+        .run_app(runner)
+        .map_err(|e| format!("event loop: {e}"))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(e) = init_error.take() {
+        return Err(e);
+    }
+    Ok(())
 }
 
-/// The owned slice of Config that GPU init needs — owned so the wasm path can
-/// move it into a spawned future.
+/// Owned GPU subset of Config so the wasm init future can take ownership.
 struct GpuOptions {
     power_preference: wgpu::PowerPreference,
     features: wgpu::Features,
@@ -106,67 +98,22 @@ struct GpuOptions {
     desired_maximum_frame_latency: u32,
 }
 
-fn gpu_options(cfg: &Config) -> GpuOptions {
-    GpuOptions {
-        power_preference: cfg.power_preference,
-        features: cfg.device_features,
-        limits: cfg.device_limits.clone(),
-        present_mode: cfg.initial_present_mode(),
-        desired_maximum_frame_latency: cfg.desired_maximum_frame_latency,
-    }
-}
-
-fn create_window(cfg: &Config, event_loop: &ActiveEventLoop) -> Result<Arc<Window>, String> {
-    #[allow(unused_mut)]
-    let mut attrs = Window::default_attributes()
-        .with_title(&cfg.title)
-        .with_inner_size(winit::dpi::LogicalSize::new(cfg.size.0, cfg.size.1))
-        .with_resizable(cfg.resizable);
-    // Native: created invisible, shown after the first frame presents (no
-    // white flash). Web: no white-flash problem and set_visible is unreliable
-    // on the canvas, so it starts visible.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        attrs = attrs.with_visible(false);
-        if let Some(icon) = &cfg.icon {
-            match winit::window::Icon::from_rgba(icon.rgba.clone(), icon.width, icon.height) {
-                Ok(icon) => attrs = attrs.with_window_icon(Some(icon)),
-                Err(e) => log::warn!("window icon rejected: {e}"),
-            }
-        }
-    }
-    let window = Arc::new(
-        event_loop
-            .create_window(attrs)
-            .map_err(|e| format!("create_window: {e}"))?,
-    );
-    #[cfg(target_arch = "wasm32")]
-    {
-        use winit::platform::web::WindowExtWebSys;
-        let canvas = window.canvas().ok_or("window has no canvas")?;
-        // Fill the parent; winit's ResizeObserver picks up the CSS size and
-        // emits Resized (config.size is only the initial backing store on web).
-        let _ = canvas.style().set_property("width", "100%");
-        let _ = canvas.style().set_property("height", "100%");
-        web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.body())
-            .ok_or("no document body")?
-            .append_child(&canvas)
-            .map_err(|_| "failed to append canvas to body")?;
-    }
-    Ok(window)
+struct BuiltGpu {
+    ctx: Ctx,
+    #[cfg(target_os = "android")]
+    instance: wgpu::Instance,
+    #[cfg(target_os = "android")]
+    adapter: wgpu::Adapter,
 }
 
 /// Async GPU init: adapter, device, configured surface, assembled Ctx.
-/// Blocked on via pollster on native; spawned as a browser future on wasm.
+/// Blocked on via pollster on native/Android; spawned as a browser future on wasm.
 async fn build_ctx(
     opts: GpuOptions,
-    window: Arc<Window>,
-    proxy: EventLoopProxy<()>,
-) -> Result<Ctx, String> {
-    // _from_env: WGPU_BACKEND etc. can override without a rebuild. The display
-    // handle is needed for presentability on GLES/Wayland; harmless elsewhere.
+    window: Arc<dyn Window>,
+    proxy: EventLoopProxy,
+    #[cfg(target_os = "android")] files_dir: PathBuf,
+) -> Result<BuiltGpu, String> {
     let descriptor = crate::platform_instance_descriptor(
         wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(window.clone())),
     );
@@ -174,13 +121,18 @@ async fn build_ctx(
     let surface = instance
         .create_surface(window.clone())
         .map_err(|e| format!("create_surface: {e}"))?;
+    let label = if cfg!(target_os = "android") {
+        "chad-android-device"
+    } else {
+        "chad-device"
+    };
     let (adapter, device, queue) = crate::request_adapter_and_device(
         &instance,
         Some(&surface),
         opts.power_preference,
         opts.features,
         opts.limits,
-        "chad-device",
+        label,
     )
     .await?;
 
@@ -190,7 +142,8 @@ async fn build_ctx(
         .iter()
         .copied()
         .find(|f| f.is_srgb())
-        .unwrap_or(caps.formats[0]);
+        .or_else(|| caps.formats.first().copied())
+        .ok_or("surface has no supported formats")?;
     // WebGPU surfaces only list non-sRGB formats; render through an sRGB view
     // of the same texture so colors match native. No-op where base is sRGB.
     let surface_format = base_format.add_srgb_suffix();
@@ -199,7 +152,7 @@ async fn build_ctx(
     } else {
         vec![]
     };
-    let size = window.inner_size();
+    let size = window.surface_size();
     let surface_config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format: base_format,
@@ -209,8 +162,6 @@ async fn build_ctx(
         alpha_mode: caps.alpha_modes[0],
         view_formats,
         desired_maximum_frame_latency: opts.desired_maximum_frame_latency,
-        // Auto = wgpu's historical sRGB behavior; HDR output is opt-in and
-        // out of scope for the runner (games can reconfigure if they care).
         color_space: wgpu::SurfaceColorSpace::Auto,
     };
     surface.configure(&device, &surface_config);
@@ -223,38 +174,90 @@ async fn build_ctx(
         surface_config.present_mode
     );
 
-    Ok(Ctx {
-        window,
-        device,
-        queue,
-        surface_format,
-        dt: 0.0,
-        elapsed: 0.0,
-        frame_index: 0,
-        surface,
-        surface_config,
-        proxy,
-        exit: false,
-        surface_dirty: false,
-        alpha: 1.0,
+    let focused = window.has_focus();
+    #[cfg(target_os = "android")]
+    let mobile_viewport = MobileViewport {
+        visible: PhysicalRect::new(
+            0.0,
+            0.0,
+            surface_config.width as f32,
+            surface_config.height as f32,
+        ),
+        keyboard_visible: false,
+    };
+
+    Ok(BuiltGpu {
+        ctx: Ctx {
+            window,
+            device,
+            queue,
+            surface_format,
+            dt: 0.0,
+            elapsed: 0.0,
+            frame_index: 0,
+            focused,
+            surface: Some(surface),
+            surface_config,
+            proxy,
+            exit: false,
+            surface_dirty: false,
+            alpha: 1.0,
+            #[cfg(target_os = "android")]
+            files_dir,
+            #[cfg(target_os = "android")]
+            mobile_viewport,
+            #[cfg(target_os = "android")]
+            text_input: None,
+        },
+        #[cfg(target_os = "android")]
+        instance,
+        #[cfg(target_os = "android")]
+        adapter,
     })
 }
 
-struct Runner<G: ChadApp> {
+/// Unified winit application handler for Desktop, Web, and Android.
+pub struct Runner<G> {
     config: Config,
-    proxy: EventLoopProxy<()>,
+    init: Option<InitFn<G>>,
     state: Option<State<G>>,
-    init_error: Option<String>,
-    /// wasm: the spawned init future parks the finished Ctx here, then pings
-    /// the loop via the proxy; `user_event` completes the handoff. Cell (not
-    /// RefCell): the value is only ever moved in and taken out, never borrowed.
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    init_error: Rc<Cell<Option<String>>>,
     #[cfg(target_arch = "wasm32")]
-    pending_ctx: Rc<Cell<Option<Result<Ctx, String>>>>,
+    pending_gpu: Rc<Cell<Option<Result<BuiltGpu, String>>>>,
+    #[cfg(target_arch = "wasm32")]
+    init_started: bool,
+}
+
+#[cfg(target_os = "android")]
+impl<G> Runner<G> {
+    #[doc(hidden)]
+    pub fn new_android(
+        config: Config,
+        init: impl FnOnce(&mut Ctx) -> Result<G, String> + 'static,
+    ) -> Self {
+        if config.init_logging {
+            let _ = env_logger::Builder::from_env(
+                env_logger::Env::default()
+                    .default_filter_or("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"),
+            )
+            .try_init();
+        }
+        Self {
+            config,
+            init: Some(Box::new(init)),
+            state: None,
+        }
+    }
 }
 
 struct State<G> {
     game: G,
     ctx: Ctx,
+    #[cfg(target_os = "android")]
+    instance: wgpu::Instance,
+    #[cfg(target_os = "android")]
+    adapter: wgpu::Adapter,
     start: Instant,
     last: Instant,
     accumulator: f32,
@@ -262,12 +265,59 @@ struct State<G> {
     minimized: bool,
 }
 
+#[cfg(target_os = "android")]
+impl<G: ChadApp> State<G> {
+    fn attach_surface(&mut self) -> Result<(), String> {
+        let surface = self
+            .instance
+            .create_surface(self.ctx.window.clone())
+            .map_err(|error| format!("recreate Android surface: {error}"))?;
+        let caps = surface.get_capabilities(&self.adapter);
+        if !caps.formats.contains(&self.ctx.surface_config.format) {
+            return Err("Android surface format changed; restart the app".into());
+        }
+        let size = self.ctx.window.surface_size();
+        self.ctx.surface_config.width = size.width.max(1);
+        self.ctx.surface_config.height = size.height.max(1);
+        surface.configure(&self.ctx.device, &self.ctx.surface_config);
+        self.ctx.surface = Some(surface);
+        self.ctx.surface_dirty = false;
+        self.last = Instant::now();
+        self.ctx.dt = 0.0;
+        self.ctx.elapsed = (self.last - self.start).as_secs_f32();
+        self.ctx.focused = self.ctx.window.has_focus();
+        self.refresh_mobile_viewport();
+        log::info!(
+            "Android surface ready: {}x{}",
+            self.ctx.surface_config.width,
+            self.ctx.surface_config.height
+        );
+        Ok(())
+    }
+
+    fn refresh_mobile_viewport(&mut self) {
+        let insets = self.ctx.window.safe_area();
+        let (width, height) = self.ctx.size();
+        let viewport = MobileViewport {
+            visible: PhysicalRect::new(
+                insets.left as f32,
+                insets.top as f32,
+                width.saturating_sub(insets.left.saturating_add(insets.right)) as f32,
+                height.saturating_sub(insets.top.saturating_add(insets.bottom)) as f32,
+            ),
+            keyboard_visible: self.ctx.window.as_ref().keyboard_visible(),
+        };
+        if viewport != self.ctx.mobile_viewport {
+            self.ctx.mobile_viewport = viewport;
+            self.game.viewport_changed(&mut self.ctx, viewport);
+        }
+    }
+}
+
 impl<G: ChadApp> Runner<G> {
-    fn finish_init(&mut self, mut ctx: Ctx, event_loop: &ActiveEventLoop) {
-        // Re-sync size at handoff: on web the canvas gets its real (CSS-driven)
-        // size asynchronously, and any Resized emitted during async GPU init
-        // was dropped (no state yet). Resized events from here on flow normally.
-        let size = ctx.window.inner_size();
+    fn finish_init(&mut self, built: BuiltGpu, event_loop: &dyn ActiveEventLoop) {
+        let mut ctx = built.ctx;
+        let size = ctx.window.surface_size();
         if size.width > 0
             && size.height > 0
             && (size.width, size.height) != (ctx.surface_config.width, ctx.surface_config.height)
@@ -276,46 +326,64 @@ impl<G: ChadApp> Runner<G> {
             ctx.surface_config.height = size.height;
             ctx.surface_dirty = true;
         }
-        match G::init(&mut ctx) {
+        let Some(init) = self.init.take() else {
+            return;
+        };
+        match init(&mut ctx) {
             Ok(game) => {
                 let now = Instant::now();
                 self.state = Some(State {
                     game,
                     ctx,
+                    #[cfg(target_os = "android")]
+                    instance: built.instance,
+                    #[cfg(target_os = "android")]
+                    adapter: built.adapter,
                     start: now,
                     last: now,
                     accumulator: 0.0,
-                    shown: cfg!(target_arch = "wasm32"),
+                    shown: cfg!(any(target_arch = "wasm32", target_os = "android")),
                     minimized: false,
                 });
-                // Drive the first frame directly: hidden windows don't
-                // reliably receive RedrawRequested (Windows sends no paint
-                // messages to invisible windows), and the window is only shown
-                // after the first present — waiting would deadlock invisibly.
                 let state = self.state.as_mut().unwrap();
-                Self::tick(state, &self.config);
-                if !state.shown {
-                    // First present failed (e.g. stale surface): show anyway
-                    // rather than never; the next tick repairs the surface.
-                    state.ctx.window.set_visible(true);
-                    state.shown = true;
-                    state.ctx.window.request_redraw();
-                }
+                #[cfg(target_os = "android")]
+                state.refresh_mobile_viewport();
+                state.game.resumed(&mut state.ctx);
                 if state.ctx.exit {
                     event_loop.exit();
+                    return;
+                }
+                #[cfg(target_os = "android")]
+                state.ctx.window.request_redraw();
+                #[cfg(not(target_os = "android"))]
+                {
+                    // Drive the first frame directly: hidden desktop windows do
+                    // not reliably receive RedrawRequested before becoming visible.
+                    if let Err(e) = Self::tick(state, &self.config) {
+                        self.fail(e, event_loop);
+                        return;
+                    }
+                    if !state.shown {
+                        state.ctx.window.set_visible(true);
+                        state.shown = true;
+                        state.ctx.window.request_redraw();
+                    }
+                    if state.ctx.exit {
+                        event_loop.exit();
+                    }
                 }
             }
-            Err(e) => self.fail(format!("game init: {e}"), event_loop),
+            Err(e) => self.fail(format!("app init: {e}"), event_loop),
         }
     }
 
-    fn fail(&mut self, e: String, event_loop: &ActiveEventLoop) {
+    fn fail(&mut self, e: String, event_loop: &dyn ActiveEventLoop) {
         log::error!("init failed: {e}");
-        self.init_error = Some(e);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        self.init_error.set(Some(e));
         event_loop.exit();
     }
 
-    /// Advance game time: measure dt and run `update` per the timestep policy.
     fn advance(state: &mut State<G>, cfg: &Config) {
         let now = Instant::now();
         let real_dt = (now - state.last).as_secs_f32().min(cfg.max_dt);
@@ -344,48 +412,70 @@ impl<G: ChadApp> Runner<G> {
         }
     }
 
-    /// One full tick: update(s), then render, then pacing / next-frame scheduling.
-    fn tick(state: &mut State<G>, cfg: &Config) {
-        #[cfg(not(target_arch = "wasm32"))]
+    fn tick(state: &mut State<G>, cfg: &Config) -> Result<(), String> {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         let tick_start = Instant::now();
+        #[cfg(target_os = "android")]
+        state.refresh_mobile_viewport();
         Self::advance(state, cfg);
         if state.ctx.exit {
-            return;
+            return Ok(());
         }
 
+        let mut frame_retry = false;
         if !state.minimized {
             if state.ctx.surface_dirty {
-                state
-                    .ctx
-                    .surface
-                    .configure(&state.ctx.device, &state.ctx.surface_config);
-                state.ctx.surface_dirty = false;
+                if let Some(surface) = &state.ctx.surface {
+                    let size = state.ctx.window.surface_size();
+                    if size.width > 0 && size.height > 0 {
+                        state.ctx.surface_config.width = size.width;
+                        state.ctx.surface_config.height = size.height;
+                    }
+                    surface.configure(&state.ctx.device, &state.ctx.surface_config);
+                    state.ctx.surface_dirty = false;
+                }
             }
-            let acquired = match state.ctx.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
-                // Usable but stale-ish: render this frame, reconfigure next tick.
-                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+            let acquired = match state.ctx.surface.as_ref().map(|s| s.get_current_texture()) {
+                None => None,
+                Some(wgpu::CurrentSurfaceTexture::Success(frame)) => Some(frame),
+                Some(wgpu::CurrentSurfaceTexture::Suboptimal(frame)) => {
                     state.ctx.surface_dirty = true;
                     Some(frame)
                 }
-                // Stale surface (resize race, display change): reconfigure on
-                // the next tick and skip this frame.
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                Some(wgpu::CurrentSurfaceTexture::Outdated) => {
                     state.ctx.surface_dirty = true;
+                    frame_retry = true;
                     None
                 }
-                // Hidden/covered or slow compositor: skip quietly, try again.
-                wgpu::CurrentSurfaceTexture::Occluded | wgpu::CurrentSurfaceTexture::Timeout => {
+                Some(wgpu::CurrentSurfaceTexture::Lost) => {
+                    #[cfg(target_os = "android")]
+                    {
+                        state.ctx.surface = None;
+                        state.attach_surface()?;
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        state.ctx.surface_dirty = true;
+                    }
+                    frame_retry = true;
                     None
                 }
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    log::warn!("dropped frame: surface validation error");
+                Some(wgpu::CurrentSurfaceTexture::Occluded) => None,
+                Some(wgpu::CurrentSurfaceTexture::Timeout) => {
+                    frame_retry = true;
                     None
+                }
+                Some(wgpu::CurrentSurfaceTexture::Validation) => {
+                    #[cfg(target_os = "android")]
+                    return Err("Android surface validation failed".into());
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        log::warn!("dropped frame: surface validation error");
+                        None
+                    }
                 }
             };
             if let Some(frame) = acquired {
-                // View in surface_format (the sRGB variant where the raw
-                // surface is non-sRGB, e.g. WebGPU).
                 let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
                     format: Some(state.ctx.surface_format),
                     ..Default::default()
@@ -409,78 +499,207 @@ impl<G: ChadApp> Runner<G> {
             }
         }
 
-        // Hybrid sleep/spin limiter; browser (rAF) paces the web build instead.
-        #[cfg(not(target_arch = "wasm32"))]
+        // Hybrid sleep/spin limiter on desktop; browser rAF / Android Choreographer pace others.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         if let Some(cap) = cfg.max_fps {
-            let frame_time = Duration::from_secs_f32(1.0 / cap.max(1) as f32);
-            sleep_until(tick_start + frame_time);
+            let target = tick_start + Duration::from_secs_f32(1.0 / cap.max(1) as f32);
+            let remaining = target.duration_since(Instant::now());
+            let sleep_overhead = Duration::from_micros(500);
+            let min_useful_sleep = Duration::from_micros(500);
+            let just_go = Duration::from_micros(100);
+            if remaining > sleep_overhead + min_useful_sleep {
+                std::thread::sleep(remaining - sleep_overhead);
+            }
+            while target.duration_since(Instant::now()) > just_go {
+                std::hint::spin_loop();
+            }
         }
-        if matches!(cfg.redraw, RedrawMode::Continuous) && !state.minimized {
+        if !state.ctx.exit
+            && !state.minimized
+            && (matches!(cfg.redraw, RedrawMode::Continuous) || frame_retry)
+        {
             state.ctx.window.request_redraw();
         }
+        Ok(())
     }
 }
 
 impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.state.is_some() {
-            return; // desktop/web assumption: resumed fires once
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+        if let Some(state) = &mut self.state {
+            #[cfg(target_os = "android")]
+            if state.ctx.surface.is_none() {
+                if let Err(error) = state.attach_surface() {
+                    self.fail(error, event_loop);
+                    return;
+                }
+                state.game.resumed(&mut state.ctx);
+                if state.ctx.exit {
+                    event_loop.exit();
+                } else {
+                    state.ctx.window.request_redraw();
+                }
+            }
+            return;
         }
-        let window = match create_window(&self.config, event_loop) {
-            Ok(w) => w,
-            Err(e) => return self.fail(e, event_loop),
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.init_started {
+                return;
+            }
+            self.init_started = true;
+        }
+
+        #[allow(unused_mut)]
+        let mut attrs = WindowAttributes::default();
+        #[cfg(not(target_os = "android"))]
+        {
+            attrs = attrs
+                .with_title(&self.config.title)
+                .with_surface_size(crate::winit::dpi::LogicalSize::new(
+                    self.config.size.0,
+                    self.config.size.1,
+                ))
+                .with_resizable(self.config.resizable);
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            attrs = attrs.with_visible(false);
+            if let Some(icon) = &self.config.icon {
+                match crate::winit::icon::RgbaIcon::new(
+                    icon.rgba.clone(),
+                    icon.width,
+                    icon.height,
+                ) {
+                    Ok(icon) => attrs = attrs.with_window_icon(Some(icon.into())),
+                    Err(e) => log::warn!("window icon rejected: {e}"),
+                }
+            }
+        }
+        let window: Arc<dyn Window> = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::from(w),
+            Err(e) => return self.fail(format!("create_window: {e}"), event_loop),
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            use crate::winit::platform::web::WindowExtWeb;
+            let Some(canvas) = window.as_ref().canvas() else {
+                return self.fail("window has no canvas".into(), event_loop);
+            };
+            let _ = canvas.style().set_property("width", "100%");
+            let _ = canvas.style().set_property("height", "100%");
+            let Some(body) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.body())
+            else {
+                return self.fail("no document body".into(), event_loop);
+            };
+            if body.append_child(&canvas).is_err() {
+                return self.fail("failed to append canvas to body".into(), event_loop);
+            }
+        }
+
+        let proxy = event_loop.create_proxy();
+        let opts = GpuOptions {
+            power_preference: self.config.power_preference,
+            features: self.config.device_features,
+            limits: self.config.device_limits.clone(),
+            present_mode: self.config.initial_present_mode(),
+            desired_maximum_frame_latency: self.config.desired_maximum_frame_latency,
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
+            #[cfg(target_os = "android")]
+            let files_dir = event_loop.files_dir().to_path_buf();
             match pollster::block_on(build_ctx(
-                gpu_options(&self.config),
+                opts,
                 window,
-                self.proxy.clone(),
+                proxy,
+                #[cfg(target_os = "android")]
+                files_dir,
             )) {
-                Ok(ctx) => self.finish_init(ctx, event_loop),
+                Ok(built) => self.finish_init(built, event_loop),
                 Err(e) => self.fail(e, event_loop),
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
-            // Can't block the browser's main thread: init runs as a future,
-            // parks the Ctx in pending_ctx, and wakes the loop. Events that
-            // arrive in the gap are dropped (state is still None).
-            let slot = self.pending_ctx.clone();
-            let opts = gpu_options(&self.config);
-            let proxy = self.proxy.clone();
+            let slot = self.pending_gpu.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 let result = build_ctx(opts, window, proxy.clone()).await;
                 slot.set(Some(result));
-                let _ = proxy.send_event(());
+                proxy.wake_up();
             });
+        }
+    }
+
+    fn destroy_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        if let Some(state) = &mut self.state {
+            let Some(surface) = state.ctx.surface.take() else {
+                return;
+            };
+            drop(surface);
+            state.ctx.elapsed = (Instant::now() - state.start).as_secs_f32();
+            state.ctx.dt = 0.0;
+            state.ctx.focused = false;
+            state.game.suspended(&mut state.ctx);
+            log::info!("surface suspended");
+            if state.ctx.exit {
+                event_loop.exit();
+            }
         }
     }
 
     fn window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: winit::window::WindowId,
+        event_loop: &dyn ActiveEventLoop,
+        _window_id: WindowId,
         event: WindowEvent,
     ) {
         let Some(state) = &mut self.state else { return };
+        state.ctx.elapsed = (Instant::now() - state.start).as_secs_f32();
         match &event {
-            WindowEvent::Resized(size) => {
+            WindowEvent::Focused(focused) => {
+                state.ctx.focused = *focused;
+                #[cfg(target_os = "android")]
+                {
+                    state.last = Instant::now();
+                    state.ctx.dt = 0.0;
+                }
+            }
+            WindowEvent::SurfaceResized(size) => {
                 state.minimized = size.width == 0 || size.height == 0;
                 if !state.minimized {
                     state.ctx.surface_config.width = size.width;
                     state.ctx.surface_config.height = size.height;
                     state.ctx.surface_dirty = true;
+                    #[cfg(target_os = "android")]
+                    if let Some(surface) = &state.ctx.surface {
+                        surface.configure(&state.ctx.device, &state.ctx.surface_config);
+                        state.ctx.surface_dirty = false;
+                        state.refresh_mobile_viewport();
+                    }
                     state.ctx.window.request_redraw();
                 }
-                // falls through: forwarded to the game after bookkeeping
             }
             WindowEvent::RedrawRequested => {
-                Self::tick(state, &self.config);
+                if state.ctx.surface.is_none() {
+                    return;
+                }
+                let size = state.ctx.window.surface_size();
+                if size.width == 0 || size.height == 0 {
+                    return;
+                }
+                if let Err(e) = Self::tick(state, &self.config) {
+                    self.fail(e, event_loop);
+                    return;
+                }
                 if state.ctx.exit {
                     event_loop.exit();
                 }
-                return; // frame() is the redraw; not forwarded as an event
+                return;
             }
             _ => {}
         }
@@ -492,8 +711,8 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
 
     fn device_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        _device_id: winit::event::DeviceId,
+        event_loop: &dyn ActiveEventLoop,
+        _device_id: Option<DeviceId>,
         event: DeviceEvent,
     ) {
         let Some(state) = &mut self.state else { return };
@@ -503,32 +722,67 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
         }
     }
 
-    #[allow(unused_variables)]
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
-        // wasm: a ping may mean async init just finished — complete the handoff.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
         #[cfg(target_arch = "wasm32")]
         if self.state.is_none() {
-            if let Some(result) = self.pending_ctx.take() {
+            if let Some(result) = self.pending_gpu.take() {
                 match result {
-                    Ok(ctx) => self.finish_init(ctx, event_loop),
+                    Ok(built) => self.finish_init(built, event_loop),
                     Err(e) => self.fail(e, event_loop),
                 }
             }
             return;
         }
-        // Waker ping from another thread: schedule a tick so the game can
-        // drain whatever channels it owns.
         if let Some(state) = &self.state {
-            state.ctx.window.request_redraw();
+            if state.ctx.surface.is_some() {
+                state.ctx.window.request_redraw();
+            }
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // While minimized, RedrawRequested stops arriving and the redraw chain
-        // stalls; keep updates ticking on a timer if configured. (Native only:
-        // browsers don't minimize the canvas, and std Instant doesn't exist
-        // on wasm.)
-        #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    fn text_input_request(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        _window_id: WindowId,
+        session_id: TextInputSessionId,
+        request: TextInputRequest,
+    ) -> TextInputResponse {
+        let Some(state) = &mut self.state else {
+            return TextInputResponse::Unsupported;
+        };
+        let response = state
+            .game
+            .text_input_request(&mut state.ctx, session_id, request);
+        if state.ctx.exit {
+            event_loop.exit();
+        }
+        response
+    }
+
+    #[cfg(target_os = "android")]
+    fn back_requested(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        _window_id: WindowId,
+    ) -> BackResponse {
+        let Some(state) = &mut self.state else {
+            return BackResponse::SystemDefault;
+        };
+        let handled = state.game.back_requested(&mut state.ctx);
+        if state.ctx.exit {
+            event_loop.exit();
+        }
+        if handled {
+            BackResponse::Handled
+        } else {
+            BackResponse::SystemDefault
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         {
             let Some(state) = &mut self.state else { return };
             if state.minimized && self.config.update_while_minimized {

@@ -1,13 +1,13 @@
 //! Thin platform layer over winit + wgpu. The runner owns the event loop,
-//! window, GPU init, surface lifecycle, and frame timing. Desktop/web games use
-//! `ChadApp` and `Ctx`; Android uses its separate `android::App` and `android::Ctx`.
-//! Both expose raw winit events and wgpu types.
+//! window, GPU init, surface lifecycle, and frame timing, and exposes raw winit
+//! events and wgpu types across Desktop, Web, and Android.
+//!
 //! Window-independent rendering can target [`RenderContext`]; native tools can
 //! render through an owning [`HeadlessCtx`] without a window or event loop.
 //!
-//! Pins **winit 0.30** on desktop/web, the experimental current-git Android fork on Android,
-//! and **wgpu 30**. They are re-exported as [`chad::winit`](winit) and
-//! [`chad::wgpu`](wgpu) — write your code against those, don't add your own.
+//! Pins **winit 0.31** (via `winit-android-support`) and **wgpu 30**. They are
+//! re-exported as [`chad::winit`](winit) and [`chad::wgpu`](wgpu) — write your
+//! code against those, don't add your own.
 //!
 //! Scope rule: something belongs in this crate only if implementing it
 //! correctly requires touching the event loop, window, or surface lifecycle —
@@ -28,25 +28,19 @@ pub mod winit {
     }
 }
 
-mod mobile;
-pub use mobile::*;
-
 mod config;
 pub use config::*;
 mod render;
 pub use render::*;
-#[cfg(not(target_os = "android"))]
 mod ctx;
-#[cfg(not(target_os = "android"))]
 pub use ctx::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub use headless::*;
-#[cfg(not(target_os = "android"))]
 mod runner;
 #[cfg(not(target_os = "android"))]
-pub use runner::*;
+pub use runner::run;
 #[cfg(target_os = "android")]
 pub mod android;
 
@@ -110,24 +104,46 @@ pub(crate) async fn request_adapter_and_device(
     Ok((adapter, device, queue))
 }
 
-#[cfg(not(target_os = "android"))]
 use winit::event::{DeviceEvent, WindowEvent};
+#[cfg(target_os = "android")]
+use winit::text_input::{TextInputRequest, TextInputResponse, TextInputSessionId};
 
-#[cfg(not(target_os = "android"))]
 pub trait ChadApp: Sized {
-    /// Called once, on the main thread, after the window and GPU are ready.
-    fn init(ctx: &mut Ctx) -> Result<Self, String>;
-
-    /// Raw window events, unfiltered. The runner has already handled surface
-    /// bookkeeping for `Resized` before forwarding it. `CloseRequested` is
-    /// forwarded, not acted on — call `ctx.exit()` yourself (or intercept it
-    /// for a save prompt). `RedrawRequested` is not forwarded; [`Self::frame`]
-    /// is the redraw.
+    /// Raw window events, unfiltered. Surface bookkeeping for `SurfaceResized`
+    /// runs before forwarding. `CloseRequested` is forwarded, not acted on —
+    /// call `ctx.exit()` yourself. `RedrawRequested` is not forwarded;
+    /// [`Self::frame`] is the redraw.
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent);
 
-    /// Raw device events (e.g. `DeviceEvent::MouseMotion` for unaccelerated
-    /// mouse deltas — what a mouselook camera wants, unlike `CursorMoved`).
+    /// Raw device events (e.g. `DeviceEvent::PointerMotion` for unaccelerated
+    /// mouse deltas).
     fn device_event(&mut self, _ctx: &mut Ctx, _event: &DeviceEvent) {}
+
+    /// Called after initialization and whenever a destroyed surface is recreated.
+    fn resumed(&mut self, _ctx: &mut Ctx) {}
+
+    /// Called after the wgpu surface is dropped and before the OS releases its surface.
+    fn suspended(&mut self, _ctx: &mut Ctx) {}
+
+    #[cfg(target_os = "android")]
+    fn viewport_changed(&mut self, _ctx: &mut Ctx, _viewport: android::MobileViewport) {}
+
+    /// Synchronously services the focused Android `InputConnection`.
+    #[cfg(target_os = "android")]
+    fn text_input_request(
+        &mut self,
+        _ctx: &mut Ctx,
+        _session_id: TextInputSessionId,
+        _request: TextInputRequest,
+    ) -> TextInputResponse {
+        TextInputResponse::Unsupported
+    }
+
+    /// Return `true` to consume Android Back.
+    #[cfg(target_os = "android")]
+    fn back_requested(&mut self, _ctx: &mut Ctx) -> bool {
+        false
+    }
 
     /// Simulation tick. Under `Timestep::Variable`, called once per frame with
     /// `ctx.dt` = real (clamped) frame time. Under `Timestep::Fixed`, called
@@ -135,7 +151,7 @@ pub trait ChadApp: Sized {
     fn update(&mut self, ctx: &mut Ctx);
 
     /// Render the frame into `view`. Acquire/present are the runner's job;
-    /// record and submit whatever passes you like. Skipped while minimized.
-    /// Under `Timestep::Fixed`, `ctx.alpha()` is the interpolation factor.
+    /// skipped while minimized or suspended. Under `Timestep::Fixed`,
+    /// `ctx.alpha()` is the interpolation factor.
     fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView);
 }

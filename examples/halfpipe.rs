@@ -65,10 +65,6 @@ impl Halfpipe {
 }
 
 impl ChadApp for Halfpipe {
-    fn init(ctx: &mut Ctx) -> Result<Self, String> {
-        Ok(Self::new(ctx))
-    }
-
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         match event {
             WindowEvent::CloseRequested => ctx.exit(),
@@ -105,12 +101,7 @@ fn title(interp: bool) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const SIZE: (u32, u32) = (854, 480);
-    let config = Config {
-        size: SIZE,
-        init_logging: false,
-        ..Default::default()
-    };
-    let ctx = chad::HeadlessCtx::new(&config)?;
+    let ctx = chad::HeadlessCtx::new(SIZE.0, SIZE.1)?;
     let mut halfpipe = Halfpipe::new(&ctx);
     halfpipe.theta = 0.78;
     halfpipe.prev_theta = 0.78;
@@ -133,7 +124,7 @@ fn main() {
     if common::run_screenshot(screenshot) {
         return;
     }
-    if let Err(e) = chad::run::<Halfpipe>(config) {
+    if let Err(e) = chad::run(config, |ctx| Ok(Halfpipe::new(ctx))) {
         eprintln!("{e}");
     }
 }

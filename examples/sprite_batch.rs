@@ -241,10 +241,6 @@ impl SpriteBatch {
     }
 }
 impl ChadApp for SpriteBatch {
-    fn init(ctx: &mut Ctx) -> Result<Self, String> {
-        Ok(Self::new(ctx))
-    }
-
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         SpriteBatch::event(self, ctx, event);
     }
@@ -323,12 +319,7 @@ fn sprite_pixels() -> Vec<u8> {
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const SIZE: (u32, u32) = (854, 480);
     const ELAPSED: f32 = 3.25;
-    let config = Config {
-        size: SIZE,
-        init_logging: false,
-        ..Default::default()
-    };
-    let ctx = chad::HeadlessCtx::new(&config)?;
+    let ctx = chad::HeadlessCtx::new(SIZE.0, SIZE.1)?;
     let sprites = SpriteBatch::new(&ctx);
     sprites.render(&ctx, ctx.view(), ELAPSED);
     let rgba = ctx.read_rgba8()?;
@@ -344,7 +335,7 @@ fn main() {
     if common::run_screenshot(screenshot) {
         return;
     }
-    if let Err(error) = chad::run::<SpriteBatch>(config) {
+    if let Err(error) = chad::run(config, |ctx| Ok(SpriteBatch::new(ctx))) {
         eprintln!("{error}");
     }
 }

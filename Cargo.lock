@@ -319,7 +319,7 @@ dependencies = [
  "bytemuck",
  "console_error_panic_hook",
  "console_log",
- "dpi 0.1.2 (git+https://github.com/xpjb/winit-android-support.git?rev=c90cd60290ddafa2e305ae4d4af9d301232c9758)",
+ "dpi 0.1.2 (git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a)",
  "env_logger",
  "log",
  "png",
@@ -537,7 +537,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 [[package]]
 name = "dpi"
 version = "0.1.2"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=c90cd60290ddafa2e305ae4d4af9d301232c9758#c90cd60290ddafa2e305ae4d4af9d301232c9758"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
 
 [[package]]
 name = "env_filter"
@@ -2739,10 +2739,10 @@ dependencies = [
 [[package]]
 name = "winit-android"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=c90cd60290ddafa2e305ae4d4af9d301232c9758#c90cd60290ddafa2e305ae4d4af9d301232c9758"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
 dependencies = [
  "bitflags 2.13.1",
- "dpi 0.1.2 (git+https://github.com/xpjb/winit-android-support.git?rev=c90cd60290ddafa2e305ae4d4af9d301232c9758)",
+ "dpi 0.1.2 (git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a)",
  "jni",
  "ndk",
  "raw-window-handle",
@@ -2754,11 +2754,11 @@ dependencies = [
 [[package]]
 name = "winit-core"
 version = "0.31.0-beta.4"
-source = "git+https://github.com/xpjb/winit-android-support.git?rev=c90cd60290ddafa2e305ae4d4af9d301232c9758#c90cd60290ddafa2e305ae4d4af9d301232c9758"
+source = "git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a#350d42a800011957fe80e4e5c2cb19a43740109a"
 dependencies = [
  "bitflags 2.13.1",
  "cursor-icon",
- "dpi 0.1.2 (git+https://github.com/xpjb/winit-android-support.git?rev=c90cd60290ddafa2e305ae4d4af9d301232c9758)",
+ "dpi 0.1.2 (git+https://github.com/xpjb/winit-android-support.git?rev=350d42a800011957fe80e4e5c2cb19a43740109a)",
  "keyboard-types",
  "raw-window-handle",
  "smol_str 0.3.2",

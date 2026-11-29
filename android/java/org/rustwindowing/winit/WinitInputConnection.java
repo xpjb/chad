@@ -250,15 +250,9 @@ class WinitInputConnection extends BaseInputConnection {
 
     @Override
     public boolean commitCorrection(CorrectionInfo correctionInfo) {
-        if (correctionInfo == null) {
-            return false;
-        }
-        CharSequence oldText = correctionInfo.getOldText();
-        return replaceTextRange(
-                correctionInfo.getOffset(),
-                correctionInfo.getOffset() + (oldText == null ? 0 : oldText.length()),
-                correctionInfo.getNewText(),
-                1);
+        // commitCorrection notifies the editor for visual highlighting only; the IME already
+        // committed the replacement text via commitText / setComposingText.
+        return false;
     }
 
     @Override

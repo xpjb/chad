@@ -5,7 +5,7 @@
 //! `cargo run --example clock`
 
 use chad::winit::event::WindowEvent;
-use chad::{AppIcon, ChadApp, Config, Ctx, RedrawMode, RenderContext, wgpu};
+use chad::{AppIcon, ChadApp, Config, Ctx, RedrawMode, wgpu};
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
 #[cfg(target_arch = "wasm32")]
@@ -53,7 +53,7 @@ impl Drop for WakeInterval {
 }
 
 impl Clock {
-    fn new(ctx: &impl RenderContext) -> Self {
+    fn new(ctx: &Ctx) -> Self {
         let (pipeline, ubuf, bind) = fullscreen_pipeline(ctx, WGSL, 32);
         Self {
             pipeline,
@@ -64,21 +64,6 @@ impl Clock {
         }
     }
 
-    fn render(&self, ctx: &impl RenderContext, view: &wgpu::TextureView, elapsed: f32) {
-        const TAU: f32 = std::f32::consts::TAU;
-        let sec_angle = (elapsed % 60.0) / 60.0 * TAU;
-        let min_angle = ((elapsed / 60.0) % 60.0) / 60.0 * TAU;
-        let (w, h) = ctx.size();
-        write_uniforms(
-            ctx,
-            &self.ubuf,
-            &[w as f32, h as f32, 0.0, 0.0, sec_angle, min_angle, 0.0, 0.0],
-        );
-        draw_fullscreen(ctx, view, &self.pipeline, &self.bind);
-    }
-}
-
-impl Clock {
     fn init(ctx: &mut Ctx) -> Result<Self, String> {
         #[cfg(not(target_arch = "wasm32"))]
         let clock = Self::new(ctx);
@@ -113,7 +98,16 @@ impl ChadApp for Clock {
     fn update(&mut self, _ctx: &mut Ctx) {}
 
     fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
-        self.render(ctx, view, ctx.elapsed);
+        const TAU: f32 = std::f32::consts::TAU;
+        let sec_angle = (ctx.elapsed % 60.0) / 60.0 * TAU;
+        let min_angle = ((ctx.elapsed / 60.0) % 60.0) / 60.0 * TAU;
+        let (w, h) = ctx.size();
+        write_uniforms(
+            ctx,
+            &self.ubuf,
+            &[w as f32, h as f32, 0.0, 0.0, sec_angle, min_angle, 0.0, 0.0],
+        );
+        draw_fullscreen(ctx, view, &self.pipeline, &self.bind);
     }
 }
 
@@ -141,12 +135,17 @@ fn icon() -> AppIcon {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
+    const SIZE: (u32, u32) = (854, 480);
     const ELAPSED: f32 = 75.0;
-    let ctx = chad::HeadlessCtx::new(854, 480)?;
-    let clock = Clock::new(&ctx);
-    clock.render(&ctx, ctx.view(), ELAPSED);
-    let rgba = ctx.read_rgba8()?;
-    common::write_png(path, ctx.size().0, ctx.size().1, &rgba)
+    let config = Config {
+        size: SIZE,
+        ..Default::default()
+    };
+    let mut headless = chad::Headless::new(config, |ctx| Ok(Clock::new(ctx)))?;
+    headless.ctx.elapsed = ELAPSED;
+    headless.render();
+    let rgba = headless.read_rgba8()?;
+    common::write_png(path, SIZE.0, SIZE.1, &rgba)
 }
 
 fn main() {
@@ -169,11 +168,11 @@ fn main() {
 // --- boilerplate (examples are self-contained) ---
 
 fn fullscreen_pipeline(
-    ctx: &impl RenderContext,
+    ctx: &Ctx,
     wgsl: &str,
     uniform_size: u64,
 ) -> (wgpu::RenderPipeline, wgpu::Buffer, wgpu::BindGroup) {
-    let device = ctx.device();
+    let device = &ctx.device;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -222,7 +221,7 @@ fn fullscreen_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs_main"),
-            targets: &[Some(ctx.format().into())],
+            targets: &[Some(ctx.surface_format.into())],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -234,19 +233,19 @@ fn fullscreen_pipeline(
     (pipeline, ubuf, bind)
 }
 
-fn write_uniforms(ctx: &impl RenderContext, buf: &wgpu::Buffer, data: &[f32]) {
+fn write_uniforms(ctx: &Ctx, buf: &wgpu::Buffer, data: &[f32]) {
     let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_ne_bytes()).collect();
-    ctx.queue().write_buffer(buf, 0, &bytes);
+    ctx.queue.write_buffer(buf, 0, &bytes);
 }
 
 fn draw_fullscreen(
-    ctx: &impl RenderContext,
+    ctx: &Ctx,
     view: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     bind: &wgpu::BindGroup,
 ) {
     let mut encoder = ctx
-        .device()
+        .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -269,7 +268,7 @@ fn draw_fullscreen(
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
-    ctx.queue().submit(std::iter::once(encoder.finish()));
+    ctx.queue.submit(std::iter::once(encoder.finish()));
 }
 
 const WGSL: &str = r#"

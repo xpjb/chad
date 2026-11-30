@@ -2,7 +2,7 @@
 
 A thin platform layer for games and apps on **winit + wgpu**. Not an engine.
 
-**Desktop · WebGPU · Android (Java UI Looper + Vulkan)**
+**Desktop · WebGPU · Android (Java UI Looper + Vulkan) · Headless**
 
 > **Re-exports winit `0.31` (via `winit-android-support`) + wgpu `30`** as `chad::winit` / `chad::wgpu` — write against those, don't add your own. See [Versioning](#versioning).
 
@@ -45,6 +45,40 @@ fn main() {
 }
 ```
 
+## Headless driving & visual testing
+
+Windowed and headless runs share the exact same `ChadApp` trait and `Ctx` type —
+no separate context type, no app refactoring, and **no display server or Xvfb**.
+Use `chad::Headless<G>` on native targets to initialize any app on the real GPU,
+feed synthetic `winit` events or mutate app state directly, step frames, and
+read back tightly packed RGBA8 pixels:
+
+```rust
+let mut app = chad::Headless::new(
+    Config { size: (1280, 720), ..Default::default() },
+    |ctx| Ok(Game::new(ctx)),
+)?;
+app.event(&WindowEvent::Focused(true)); // feed real winit events
+app.resize(1600, 900);                  // resize target + deliver SurfaceResized
+app.step(1.0 / 60.0);                   // run update(s) + frame into offscreen target
+let rgba = app.read_rgba8()?;           // tightly packed top-to-bottom RGBA8
+```
+
+`app.app` and `app.ctx` are public, so tests can jump straight to any private
+screen or state inside a `#[test]` in the app's own crate (zero extra crates or
+binaries). `ctx.window()` returns `None` when headless, while `device`, `queue`,
+`surface_format`, `size()`, `scale_factor()`, `dt`, `elapsed`, `frame_index`,
+and `waker()` (`take_woken()`) work across both modes.
+
+For standalone offscreen rendering without a `ChadApp`, construct `Ctx` directly
+with `Ctx::headless(width, height)` (or `Ctx::headless_with_config(&config)`),
+render into `ctx.headless_view().unwrap()`, and call `ctx.read_rgba8()`.
+
+Image encoding remains consumer-owned. The examples add a local
+`--screenshot <path>` path using `chad::Headless`. Regenerate every committed
+example preview with `scripts/update-gallery.ps1` on Windows or
+`scripts/update-gallery.sh` on Unix.
+
 ## Examples
 
 Run an example with `cargo run --example <name>`. Click a preview to run its Web build:
@@ -56,27 +90,6 @@ Run an example with `cargo run --example <name>`. Click a preview to run its Web
 | 3 | [![Clock](https://raw.githubusercontent.com/xpjb/chad/master/gallery/clock.png)](https://xpjb.github.io/chad/clock/) | [`clock`](examples/clock.rs) · [Web](https://xpjb.github.io/chad/clock/)<br>On-demand redraw with `Waker`, plus a procedural window icon |
 | 4 | [![Sprite batch](https://raw.githubusercontent.com/xpjb/chad/master/gallery/sprite_batch.png)](https://xpjb.github.io/chad/sprite_batch/) | [`sprite_batch`](examples/sprite_batch.rs) · [Web](https://xpjb.github.io/chad/sprite_batch/)<br>Generated character texture, dynamic instances, alpha blending, one draw |
 | 5 | [![Fractal flight](https://raw.githubusercontent.com/xpjb/chad/master/gallery/fractal_flight.png)](https://xpjb.github.io/chad/fractal_flight/) | [`fractal_flight`](examples/fractal_flight.rs) · [Web](https://xpjb.github.io/chad/fractal_flight/)<br>Advanced Mandelbox raymarching showcase with flight controls and collision |
-
-## Headless rendering
-
-On native targets, `HeadlessCtx` owns a wgpu device and one RGBA8 sRGB
-offscreen target. Both `Ctx` and `HeadlessCtx` implement `RenderContext`, so
-window-independent setup and drawing can use the same renderer:
-
-```rust
-fn draw(ctx: &impl chad::RenderContext, view: &chad::wgpu::TextureView) {
-    // Build/encode/submit raw wgpu work through ctx.device() and ctx.queue().
-}
-
-let ctx = chad::HeadlessCtx::new(1280, 720)?;
-draw(&ctx, ctx.view());
-let rgba = ctx.read_rgba8()?;
-```
-
-The readback is tightly packed, top-to-bottom RGBA8; image encoding remains
-consumer-owned. The examples add a local `--screenshot <path>` path using this
-same rendering code. Regenerate every committed example preview with
-`scripts/update-gallery.ps1` on Windows or `scripts/update-gallery.sh` on Unix.
 
 ## Android
 
@@ -114,7 +127,7 @@ document. `Ctx::files_dir()` exposes the Activity's private persistent storage d
 - Surface lifecycle: resize, surface-lost recovery, minimize handling, sRGB
   view formats where the surface is non-sRGB (WebGPU), show-after-first-frame
   (no white flash)
-- A native `HeadlessCtx` implementing the same `RenderContext` as `Ctx`, with an owned offscreen target and RGBA8 readback
+- Unified headless driver (`chad::Headless<G>`) and standalone `Ctx::headless(w, h)` sharing the same `ChadApp` and `Ctx` — synthetic events, deterministic stepping, and RGBA8 readback with no display server or Xvfb
 - Frame timing: variable dt or a fix-your-timestep accumulator
   (`Timestep::Fixed`) with interpolation alpha and a death-spiral clamp; dt is
   clamped so debugger pauses don't launch your player through a wall

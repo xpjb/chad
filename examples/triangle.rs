@@ -2,7 +2,7 @@
 //! `cargo run --example triangle`
 
 use chad::winit::event::WindowEvent;
-use chad::{ChadApp, Config, Ctx, RenderContext, wgpu};
+use chad::{ChadApp, Config, Ctx, wgpu};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
@@ -19,22 +19,22 @@ struct Triangle {
 }
 
 impl Triangle {
-    fn new(ctx: &impl RenderContext) -> Self {
+    fn new(ctx: &Ctx) -> Self {
         let shader = ctx
-            .device()
+            .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("triangle-shader"),
                 source: wgpu::ShaderSource::Wgsl(TRIANGLE_WGSL.into()),
             });
         let layout = ctx
-            .device()
+            .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("triangle-layout"),
                 bind_group_layouts: &[],
                 immediate_size: 0,
             });
         let pipeline = ctx
-            .device()
+            .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("triangle-pipeline"),
                 layout: Some(&layout),
@@ -48,7 +48,7 @@ impl Triangle {
                     module: &shader,
                     entry_point: Some("fs_main"),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: ctx.format(),
+                        format: ctx.surface_format,
                         blend: Some(wgpu::BlendState::REPLACE),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -62,10 +62,20 @@ impl Triangle {
             });
         Self { pipeline }
     }
+}
 
-    fn render(&self, ctx: &impl RenderContext, view: &wgpu::TextureView) {
+impl ChadApp for Triangle {
+    fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
+        if let WindowEvent::CloseRequested = event {
+            ctx.exit();
+        }
+    }
+
+    fn update(&mut self, _ctx: &mut Ctx) {}
+
+    fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
         let mut encoder = ctx
-            .device()
+            .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
@@ -89,31 +99,20 @@ impl Triangle {
             pass.set_pipeline(&self.pipeline);
             pass.draw(0..3, 0..1);
         }
-        ctx.queue().submit(std::iter::once(encoder.finish()));
-    }
-}
-
-impl ChadApp for Triangle {
-    fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
-        if let WindowEvent::CloseRequested = event {
-            ctx.exit();
-        }
-    }
-
-    fn update(&mut self, _ctx: &mut Ctx) {}
-
-    fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
-        self.render(ctx, view);
+        ctx.queue.submit(std::iter::once(encoder.finish()));
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const SIZE: (u32, u32) = (854, 480);
-    let ctx = chad::HeadlessCtx::new(SIZE.0, SIZE.1)?;
-    let triangle = Triangle::new(&ctx);
-    triangle.render(&ctx, ctx.view());
-    let rgba = ctx.read_rgba8()?;
+    let config = Config {
+        size: SIZE,
+        ..Default::default()
+    };
+    let mut headless = chad::Headless::new(config, |ctx| Ok(Triangle::new(ctx)))?;
+    headless.render();
+    let rgba = headless.read_rgba8()?;
     common::write_png(path, SIZE.0, SIZE.1, &rgba)
 }
 

@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use chad::winit::event::{ButtonSource, DeviceEvent, MouseButton, WindowEvent};
 use chad::winit::keyboard::{KeyCode, PhysicalKey};
 use chad::winit::window::CursorGrabMode;
-use chad::{ChadApp, Config, Ctx, RenderContext, wgpu};
+use chad::{ChadApp, Config, Ctx, wgpu};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
@@ -48,7 +48,7 @@ struct FractalFlight {
 }
 
 impl FractalFlight {
-    fn new(ctx: &impl RenderContext) -> Self {
+    fn new(ctx: &Ctx) -> Self {
         let (pipeline, ubuf, bind) = fullscreen_pipeline(ctx, WGSL, 48);
         let (blit_pipeline, blit_bgl, sampler) = make_blit_pipeline(ctx);
         let (low_view, low_size) = make_offscreen(ctx);
@@ -78,91 +78,24 @@ impl FractalFlight {
     }
 
     fn set_grab(&mut self, ctx: &Ctx, on: bool) {
-        if on {
-            let _ = ctx
-                .window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| ctx.window.set_cursor_grab(CursorGrabMode::Confined));
-        } else {
-            let _ = ctx.window.set_cursor_grab(CursorGrabMode::None);
+        if let Some(window) = ctx.window() {
+            if on {
+                let _ = window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            } else {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+            }
+            window.set_cursor_visible(!on);
         }
-        ctx.window.set_cursor_visible(!on);
         self.grabbed = on;
     }
 
-    fn remake_offscreen(&mut self, ctx: &impl RenderContext) {
+    fn remake_offscreen(&mut self, ctx: &Ctx) {
         let (view, size) = make_offscreen(ctx);
         self.blit_bind = make_blit_bind(ctx, &self.blit_bgl, &self.sampler, &view);
         self.low_view = view;
         self.low_size = size;
-    }
-    fn render(&self, ctx: &impl RenderContext, view: &wgpu::TextureView, elapsed: f32) {
-        write_uniforms(
-            ctx,
-            &self.ubuf,
-            &[
-                self.low_size.0 as f32,
-                self.low_size.1 as f32,
-                elapsed,
-                0.0,
-                self.pos[0],
-                self.pos[1],
-                self.pos[2],
-                0.0,
-                self.yaw,
-                self.pitch,
-                0.0,
-                0.0,
-            ],
-        );
-        let mut encoder = ctx
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        // Pass 1: raymarch at capped internal resolution.
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("raymarch-lowres"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.low_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        // Pass 2: upscale to the output.
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("blit"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.blit_pipeline);
-            pass.set_bind_group(0, &self.blit_bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        ctx.queue().submit(std::iter::once(encoder.finish()));
     }
 }
 
@@ -251,28 +184,95 @@ impl ChadApp for FractalFlight {
 
         // 1-pole low-pass on velocity: exponential approach to the wish
         // velocity, framerate-independent.
-        let k = 1.0 - (-10.0 * ctx.dt()).exp();
+        let k = 1.0 - (-10.0 * ctx.dt).exp();
         for i in 0..3 {
             self.vel[i] += (wish[i] * speed - self.vel[i]) * k;
-            self.pos[i] += self.vel[i] * ctx.dt();
+            self.pos[i] += self.vel[i] * ctx.dt;
         }
         resolve_collision(&mut self.pos);
 
         self.fps_frames += 1;
-        self.fps_time += ctx.dt();
+        self.fps_time += ctx.dt;
         if self.fps_time >= 0.5 {
             let fps = self.fps_frames as f32 / self.fps_time;
-            ctx.window.set_title(&format!(
-                "fractal flight — {fps:.0} fps — V vsync {} — F fullscreen",
-                if self.vsync { "ON" } else { "OFF" }
-            ));
+            if let Some(window) = ctx.window() {
+                window.set_title(&format!(
+                    "fractal flight — {fps:.0} fps — V vsync {} — F fullscreen",
+                    if self.vsync { "ON" } else { "OFF" }
+                ));
+            }
             self.fps_time = 0.0;
             self.fps_frames = 0;
         }
     }
 
     fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
-        self.render(ctx, view, ctx.elapsed());
+        write_uniforms(
+            ctx,
+            &self.ubuf,
+            &[
+                self.low_size.0 as f32,
+                self.low_size.1 as f32,
+                ctx.elapsed,
+                0.0,
+                self.pos[0],
+                self.pos[1],
+                self.pos[2],
+                0.0,
+                self.yaw,
+                self.pitch,
+                0.0,
+                0.0,
+            ],
+        );
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // Pass 1: raymarch at capped internal resolution.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raymarch-lowres"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.low_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // Pass 2: upscale to the output.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, &self.blit_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        ctx.queue.submit(std::iter::once(encoder.finish()));
     }
 }
 
@@ -280,13 +280,17 @@ impl ChadApp for FractalFlight {
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const SIZE: (u32, u32) = (854, 480);
     const ELAPSED: f32 = 4.0;
-    let ctx = chad::HeadlessCtx::new(SIZE.0, SIZE.1)?;
-    let mut flight = FractalFlight::new(&ctx);
-    flight.pos = [-2.0 * WORLD_SCALE, -1.6 * WORLD_SCALE, -1.44 * WORLD_SCALE];
-    flight.yaw = 0.35;
-    flight.pitch = -0.12;
-    flight.render(&ctx, ctx.view(), ELAPSED);
-    let rgba = ctx.read_rgba8()?;
+    let config = Config {
+        size: SIZE,
+        ..Default::default()
+    };
+    let mut headless = chad::Headless::new(config, |ctx| Ok(FractalFlight::new(ctx)))?;
+    headless.app.pos = [-2.0 * WORLD_SCALE, -1.6 * WORLD_SCALE, -1.44 * WORLD_SCALE];
+    headless.app.yaw = 0.35;
+    headless.app.pitch = -0.12;
+    headless.ctx.elapsed = ELAPSED;
+    headless.render();
+    let rgba = headless.read_rgba8()?;
     common::write_png(path, SIZE.0, SIZE.1, &rgba)
 }
 
@@ -375,11 +379,11 @@ fn resolve_collision(pos: &mut [f32; 3]) {
 // --- boilerplate (examples are self-contained) ---
 
 fn fullscreen_pipeline(
-    ctx: &impl RenderContext,
+    ctx: &Ctx,
     wgsl: &str,
     uniform_size: u64,
 ) -> (wgpu::RenderPipeline, wgpu::Buffer, wgpu::BindGroup) {
-    let device = ctx.device();
+    let device = &ctx.device;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -428,7 +432,7 @@ fn fullscreen_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs_main"),
-            targets: &[Some(ctx.format().into())],
+            targets: &[Some(ctx.surface_format.into())],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -454,9 +458,9 @@ fn internal_size(size: (u32, u32)) -> (u32, u32) {
     )
 }
 
-fn make_offscreen(ctx: &impl RenderContext) -> (wgpu::TextureView, (u32, u32)) {
+fn make_offscreen(ctx: &Ctx) -> (wgpu::TextureView, (u32, u32)) {
     let (lw, lh) = internal_size(ctx.size());
-    let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+    let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("lowres"),
         size: wgpu::Extent3d {
             width: lw,
@@ -466,7 +470,7 @@ fn make_offscreen(ctx: &impl RenderContext) -> (wgpu::TextureView, (u32, u32)) {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: ctx.format(),
+        format: ctx.surface_format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -477,9 +481,9 @@ fn make_offscreen(ctx: &impl RenderContext) -> (wgpu::TextureView, (u32, u32)) {
 }
 
 fn make_blit_pipeline(
-    ctx: &impl RenderContext,
+    ctx: &Ctx,
 ) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler) {
-    let device = ctx.device();
+    let device = &ctx.device;
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()),
@@ -527,7 +531,7 @@ fn make_blit_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs_main"),
-            targets: &[Some(ctx.format().into())],
+            targets: &[Some(ctx.surface_format.into())],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState::default(),
@@ -540,12 +544,12 @@ fn make_blit_pipeline(
 }
 
 fn make_blit_bind(
-    ctx: &impl RenderContext,
+    ctx: &Ctx,
     bgl: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
-    ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,
         layout: bgl,
         entries: &[
@@ -561,9 +565,9 @@ fn make_blit_bind(
     })
 }
 
-fn write_uniforms(ctx: &impl RenderContext, buf: &wgpu::Buffer, data: &[f32]) {
+fn write_uniforms(ctx: &Ctx, buf: &wgpu::Buffer, data: &[f32]) {
     let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_ne_bytes()).collect();
-    ctx.queue().write_buffer(buf, 0, &bytes);
+    ctx.queue.write_buffer(buf, 0, &bytes);
 }
 
 const WGSL: &str = r#"

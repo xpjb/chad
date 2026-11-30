@@ -4,7 +4,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use chad::winit::event::WindowEvent;
-use chad::{ChadApp, Config, Ctx, RenderContext, wgpu};
+use chad::{ChadApp, Config, Ctx, wgpu};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod common;
@@ -35,9 +35,9 @@ struct SpriteBatch {
 }
 
 impl SpriteBatch {
-    fn new(ctx: &impl RenderContext) -> Self {
-        let device = ctx.device();
-        let queue = ctx.queue();
+    fn new(ctx: &Ctx) -> Self {
+        let device = &ctx.device;
+        let queue = &ctx.queue;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sprite-batch-shader"),
             source: wgpu::ShaderSource::Wgsl(SPRITE_WGSL.into()),
@@ -172,7 +172,7 @@ impl SpriteBatch {
                 module: &shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: ctx.format(),
+                    format: ctx.surface_format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -192,7 +192,9 @@ impl SpriteBatch {
             instances,
         }
     }
+}
 
+impl ChadApp for SpriteBatch {
     fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
         if let WindowEvent::CloseRequested = event {
             ctx.exit();
@@ -201,17 +203,17 @@ impl SpriteBatch {
 
     fn update(&mut self, _ctx: &mut Ctx) {}
 
-    fn render(&self, ctx: &impl RenderContext, view: &wgpu::TextureView, elapsed: f32) {
+    fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
         let (width, height) = ctx.size();
         let screen = [width as f32, height as f32, 0.0, 0.0];
-        let sprites = make_sprites(elapsed, width as f32, height as f32);
-        ctx.queue()
+        let sprites = make_sprites(ctx.elapsed, width as f32, height as f32);
+        ctx.queue
             .write_buffer(&self.screen, 0, bytemuck::cast_slice(&screen));
-        ctx.queue()
+        ctx.queue
             .write_buffer(&self.instances, 0, bytemuck::cast_slice(&sprites));
 
         let mut encoder = ctx
-            .device()
+            .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("sprite-batch-frame"),
             });
@@ -237,20 +239,7 @@ impl SpriteBatch {
             pass.set_vertex_buffer(0, self.instances.slice(..));
             pass.draw(0..6, 0..SPRITE_COUNT as u32);
         }
-        ctx.queue().submit(std::iter::once(encoder.finish()));
-    }
-}
-impl ChadApp for SpriteBatch {
-    fn event(&mut self, ctx: &mut Ctx, event: &WindowEvent) {
-        SpriteBatch::event(self, ctx, event);
-    }
-
-    fn update(&mut self, ctx: &mut Ctx) {
-        SpriteBatch::update(self, ctx);
-    }
-
-    fn frame(&mut self, ctx: &mut Ctx, view: &wgpu::TextureView) {
-        self.render(ctx, view, ctx.elapsed());
+        ctx.queue.submit(std::iter::once(encoder.finish()));
     }
 }
 
@@ -319,10 +308,14 @@ fn sprite_pixels() -> Vec<u8> {
 fn screenshot(path: &std::path::Path) -> Result<(), String> {
     const SIZE: (u32, u32) = (854, 480);
     const ELAPSED: f32 = 3.25;
-    let ctx = chad::HeadlessCtx::new(SIZE.0, SIZE.1)?;
-    let sprites = SpriteBatch::new(&ctx);
-    sprites.render(&ctx, ctx.view(), ELAPSED);
-    let rgba = ctx.read_rgba8()?;
+    let config = Config {
+        size: SIZE,
+        ..Default::default()
+    };
+    let mut headless = chad::Headless::new(config, |ctx| Ok(SpriteBatch::new(ctx)))?;
+    headless.ctx.elapsed = ELAPSED;
+    headless.render();
+    let rgba = headless.read_rgba8()?;
     common::write_png(path, SIZE.0, SIZE.1, &rgba)
 }
 

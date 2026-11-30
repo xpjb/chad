@@ -28,7 +28,8 @@ pub struct AppIcon {
 
 pub struct Config {
     pub title: String,
-    /// Initial surface size in logical pixels on desktop/web. Ignored on Android.
+    /// Initial surface size in logical pixels on desktop/web, physical pixels
+    /// in headless mode. Ignored on Android.
     pub size: (u32, u32),
     pub resizable: bool,
     pub icon: Option<AppIcon>,

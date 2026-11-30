@@ -1,9 +1,10 @@
-use crate::RenderContext;
 use crate::winit::event_loop::EventLoopProxy;
 use crate::winit::monitor::Fullscreen;
 use crate::winit::window::Window;
 #[cfg(target_os = "android")]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[cfg(target_os = "android")]
@@ -17,24 +18,60 @@ use crate::winit::window::{
 #[cfg(target_os = "android")]
 use winit_android_support::java_activity::WindowExtJavaActivity;
 
+#[cfg(not(target_arch = "wasm32"))]
+const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+#[derive(Clone)]
+pub(crate) enum WakerInner {
+    EventLoop(EventLoopProxy),
+    #[cfg(not(target_arch = "wasm32"))]
+    Headless(Arc<AtomicBool>),
+}
+
 /// Cheap, clonable, `Send` handle that wakes the event loop from another
 /// thread. Payloadless by design: data travels through channels the app owns;
 /// this only guarantees the loop comes around soon so `update` can drain them.
-/// Continuous-mode games never need it.
+/// In headless mode, sets a wake flag inspectable via [`Ctx::take_woken`].
 #[derive(Clone)]
-pub struct Waker(pub(crate) EventLoopProxy);
+pub struct Waker(pub(crate) WakerInner);
 
 impl Waker {
     pub fn wake(&self) {
-        self.0.wake_up();
+        match &self.0 {
+            WakerInner::EventLoop(proxy) => proxy.wake_up(),
+            #[cfg(not(target_arch = "wasm32"))]
+            WakerInner::Headless(flag) => flag.store(true, Ordering::Relaxed),
+        }
     }
 }
 
-/// The one library-defined type the app touches. Everything in it is either
-/// raw (window, device, queue) or state only the runner can know (timing,
-/// surface config, loop control). No wrappers over winit or wgpu.
+pub(crate) struct WindowTarget {
+    pub(crate) window: Arc<dyn Window>,
+    pub(crate) surface: Option<wgpu::Surface<'static>>,
+    pub(crate) surface_config: wgpu::SurfaceConfiguration,
+    pub(crate) proxy: EventLoopProxy,
+    pub(crate) surface_dirty: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct HeadlessTarget {
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
+    pub(crate) size: (u32, u32),
+    pub(crate) scale_factor: f64,
+    pub(crate) woken: Arc<AtomicBool>,
+}
+
+pub(crate) enum CtxTarget {
+    Window(WindowTarget),
+    #[cfg(not(target_arch = "wasm32"))]
+    Headless(HeadlessTarget),
+}
+
+/// The one library-defined context type shared by windowed and headless runs.
+/// Everything in it is either raw (`device`, `queue`, optional `window()`) or
+/// state only the runner can know (timing, target size, loop control).
 pub struct Ctx {
-    pub window: Arc<dyn Window>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub surface_format: wgpu::TextureFormat,
@@ -44,15 +81,12 @@ pub struct Ctx {
     pub dt: f32,
     /// Seconds since init.
     pub elapsed: f32,
-    /// Frames presented so far.
+    /// Frames presented (or rendered headlessly) so far.
     pub frame_index: u64,
     pub focused: bool,
 
-    pub(crate) surface: Option<wgpu::Surface<'static>>,
-    pub(crate) surface_config: wgpu::SurfaceConfiguration,
-    pub(crate) proxy: EventLoopProxy,
+    pub(crate) target: CtxTarget,
     pub(crate) exit: bool,
-    pub(crate) surface_dirty: bool,
     pub(crate) alpha: f32,
     #[cfg(target_os = "android")]
     pub(crate) files_dir: PathBuf,
@@ -63,13 +97,46 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Current surface size in physical pixels (never zero).
+    /// Underlying winit window, or `None` when running headlessly.
+    pub fn window(&self) -> Option<&Arc<dyn Window>> {
+        match &self.target {
+            CtxTarget::Window(w) => Some(&w.window),
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => None,
+        }
+    }
+
+    pub(crate) fn window_target(&self) -> &WindowTarget {
+        match &self.target {
+            CtxTarget::Window(w) => w,
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => unreachable!("windowed runner always holds WindowTarget"),
+        }
+    }
+
+    pub(crate) fn window_target_mut(&mut self) -> &mut WindowTarget {
+        match &mut self.target {
+            CtxTarget::Window(w) => w,
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => unreachable!("windowed runner always holds WindowTarget"),
+        }
+    }
+
+    /// Current surface or offscreen target size in physical pixels (never zero).
     pub fn size(&self) -> (u32, u32) {
-        (self.surface_config.width, self.surface_config.height)
+        match &self.target {
+            CtxTarget::Window(w) => (w.surface_config.width, w.surface_config.height),
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(h) => h.size,
+        }
     }
 
     pub fn scale_factor(&self) -> f64 {
-        self.window.scale_factor()
+        match &self.target {
+            CtxTarget::Window(w) => w.window.scale_factor(),
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(h) => h.scale_factor,
+        }
     }
 
     /// Interpolation factor in [0, 1) between the last two fixed updates.
@@ -78,14 +145,21 @@ impl Ctx {
         self.alpha
     }
 
+    /// Set the interpolation factor (useful for deterministic headless frames).
+    pub fn set_alpha(&mut self, alpha: f32) {
+        self.alpha = alpha.clamp(0.0, 1.0);
+    }
+
     /// The only way the app exits. The runner checks this after every callback.
     pub fn exit(&mut self) {
         self.exit = true;
     }
 
-    /// Schedule a frame (meaningful under `RedrawMode::OnDemand`).
+    /// Schedule a frame (meaningful under `RedrawMode::OnDemand`; no-op headless).
     pub fn request_redraw(&self) {
-        self.window.request_redraw();
+        if let Some(window) = self.window() {
+            window.request_redraw();
+        }
     }
 
     pub fn set_vsync(&mut self, on: bool) {
@@ -97,23 +171,225 @@ impl Ctx {
     }
 
     pub fn set_present_mode(&mut self, mode: wgpu::PresentMode) {
-        if self.surface_config.present_mode != mode {
-            self.surface_config.present_mode = mode;
-            self.surface_dirty = true;
+        match &mut self.target {
+            CtxTarget::Window(w) => {
+                if w.surface_config.present_mode != mode {
+                    w.surface_config.present_mode = mode;
+                    w.surface_dirty = true;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => {}
         }
     }
 
     pub fn toggle_fullscreen(&self) {
-        let next = match self.window.fullscreen() {
-            Some(_) => None,
-            None => Some(Fullscreen::Borderless(None)),
-        };
-        self.window.set_fullscreen(next);
+        if let Some(window) = self.window() {
+            let next = match window.fullscreen() {
+                Some(_) => None,
+                None => Some(Fullscreen::Borderless(None)),
+            };
+            window.set_fullscreen(next);
+        }
     }
 
     pub fn waker(&self) -> Waker {
-        Waker(self.proxy.clone())
+        match &self.target {
+            CtxTarget::Window(w) => Waker(WakerInner::EventLoop(w.proxy.clone())),
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(h) => Waker(WakerInner::Headless(h.woken.clone())),
+        }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Ctx {
+    /// Create a standalone headless GPU context with an RGBA8 sRGB target of
+    /// `(width, height)` physical pixels. Zero dimensions are clamped to one.
+    pub fn headless(width: u32, height: u32) -> Result<Self, String> {
+        Self::headless_with_config(&crate::Config {
+            size: (width, height),
+            ..Default::default()
+        })
+    }
+
+    /// Create a standalone headless GPU context using `config`'s size (physical
+    /// pixels), `power_preference`, `device_features`, and `device_limits`.
+    pub fn headless_with_config(config: &crate::Config) -> Result<Self, String> {
+        pollster::block_on(async {
+            let descriptor = crate::platform_instance_descriptor(
+                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+            );
+            let instance = wgpu::Instance::new(descriptor);
+            let (_adapter, device, queue) = crate::request_adapter_and_device(
+                &instance,
+                None,
+                config.power_preference,
+                config.device_features,
+                config.device_limits.clone(),
+                "chad-headless-device",
+            )
+            .await?;
+            let size = clamped_size(config.size);
+            let (texture, view) = create_headless_target(&device, size);
+            Ok(Self {
+                device,
+                queue,
+                surface_format: HEADLESS_FORMAT,
+                dt: 0.0,
+                elapsed: 0.0,
+                frame_index: 0,
+                focused: true,
+                target: CtxTarget::Headless(HeadlessTarget {
+                    texture,
+                    view,
+                    size,
+                    scale_factor: 1.0,
+                    woken: Arc::new(AtomicBool::new(false)),
+                }),
+                exit: false,
+                alpha: 1.0,
+                #[cfg(target_os = "android")]
+                files_dir: PathBuf::new(),
+                #[cfg(target_os = "android")]
+                mobile_viewport: MobileViewport {
+                    visible: crate::android::PhysicalRect::new(
+                        0.0,
+                        0.0,
+                        size.0 as f32,
+                        size.1 as f32,
+                    ),
+                    keyboard_visible: false,
+                },
+                #[cfg(target_os = "android")]
+                text_input: None,
+            })
+        })
+    }
+
+    /// Owned offscreen render target view, or `None` when running windowed.
+    pub fn headless_view(&self) -> Option<&wgpu::TextureView> {
+        match &self.target {
+            CtxTarget::Headless(h) => Some(&h.view),
+            CtxTarget::Window(_) => None,
+        }
+    }
+
+    /// Set the scale factor reported by `scale_factor()` when running headlessly.
+    pub fn set_scale_factor(&mut self, scale: f64) {
+        if let CtxTarget::Headless(h) = &mut self.target {
+            h.scale_factor = scale.max(0.01);
+        }
+    }
+
+    /// Replace the owned headless render target. Zero dimensions are clamped to one.
+    pub fn resize_headless(&mut self, width: u32, height: u32) {
+        let size = clamped_size((width, height));
+        if let CtxTarget::Headless(h) = &mut self.target {
+            if h.size == size {
+                return;
+            }
+            let (texture, view) = create_headless_target(&self.device, size);
+            h.texture = texture;
+            h.view = view;
+            h.size = size;
+        }
+    }
+
+    /// Returns `true` if a [`Waker`] fired since the last check (headless only).
+    pub fn take_woken(&self) -> bool {
+        match &self.target {
+            CtxTarget::Headless(h) => h.woken.swap(false, Ordering::Relaxed),
+            CtxTarget::Window(_) => false,
+        }
+    }
+
+    /// Read the owned headless target into tightly packed, top-to-bottom RGBA8 pixels.
+    /// Call after submitting the commands that render the target.
+    pub fn read_rgba8(&self) -> Result<Vec<u8>, String> {
+        let CtxTarget::Headless(h) = &self.target else {
+            return Err("read_rgba8 is only supported on a headless Ctx".into());
+        };
+        let unpadded = h.size.0 * 4;
+        let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chad-headless-readback"),
+            size: (padded * h.size.1) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("chad-headless-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &h.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h.size.1),
+                },
+            },
+            wgpu::Extent3d {
+                width: h.size.0,
+                height: h.size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("poll headless readback: {error}"))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|error| format!("map headless readback: {error}"))?;
+        let mut pixels = Vec::with_capacity((unpadded * h.size.1) as usize);
+        for row in 0..h.size.1 {
+            let start = (row * padded) as usize;
+            pixels.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        }
+        Ok(pixels)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn clamped_size(size: (u32, u32)) -> (u32, u32) {
+    (size.0.max(1), size.1.max(1))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn create_headless_target(
+    device: &wgpu::Device,
+    size: (u32, u32),
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("chad-headless-target"),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HEADLESS_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
 }
 
 #[cfg(target_os = "android")]
@@ -136,8 +412,12 @@ impl Ctx {
         if self.text_input == Some(config) {
             return Ok(());
         }
+        let Some(window) = self.window() else {
+            self.text_input = Some(config);
+            return Ok(());
+        };
         if self.text_input.map(|input| input.id) != Some(config.id) {
-            self.window
+            window
                 .as_ref()
                 .set_text_input_session(TextInputSessionId::from_raw(config.id));
         }
@@ -173,7 +453,7 @@ impl Ctx {
                     .ok_or("invalid Android IME enable request")?,
             )
         };
-        self.window
+        window
             .request_ime_update(request)
             .map_err(|error| format!("configure Android text input: {error}"))?;
         self.text_input = Some(config);
@@ -182,16 +462,21 @@ impl Ctx {
 
     pub fn clear_text_input(&mut self) -> Result<(), String> {
         if self.text_input.is_some() {
-            self.window
-                .request_ime_update(ImeRequest::Disable)
-                .map_err(|error| format!("disable Android text input: {error}"))?;
+            if let Some(window) = self.window() {
+                window
+                    .request_ime_update(ImeRequest::Disable)
+                    .map_err(|error| format!("disable Android text input: {error}"))?;
+            }
             self.text_input = None;
         }
         Ok(())
     }
 
     pub fn show_keyboard(&self) -> Result<(), String> {
-        self.window
+        let Some(window) = self.window() else {
+            return Ok(());
+        };
+        window
             .as_ref()
             .set_keyboard_visible(true)
             .then_some(())
@@ -199,15 +484,22 @@ impl Ctx {
     }
 
     pub fn hide_keyboard(&self) {
-        self.window.as_ref().set_keyboard_visible(false);
+        if let Some(window) = self.window() {
+            window.as_ref().set_keyboard_visible(false);
+        }
     }
 
     pub fn move_task_to_back(&self) {
-        self.window.as_ref().move_task_to_back();
+        if let Some(window) = self.window() {
+            window.as_ref().move_task_to_back();
+        }
     }
 
     pub fn show_text_menu(&self) -> Result<(), String> {
-        self.window
+        let Some(window) = self.window() else {
+            return Ok(());
+        };
+        window
             .as_ref()
             .show_text_menu()
             .then_some(())
@@ -215,40 +507,8 @@ impl Ctx {
     }
 
     pub fn selection_haptic(&self) {
-        self.window.as_ref().selection_haptic();
-    }
-}
-
-impl RenderContext for Ctx {
-    fn device(&self) -> &wgpu::Device {
-        &self.device
-    }
-
-    fn queue(&self) -> &wgpu::Queue {
-        &self.queue
-    }
-
-    fn format(&self) -> wgpu::TextureFormat {
-        self.surface_format
-    }
-
-    fn size(&self) -> (u32, u32) {
-        self.size()
-    }
-
-    fn dt(&self) -> f32 {
-        self.dt
-    }
-
-    fn elapsed(&self) -> f32 {
-        self.elapsed
-    }
-
-    fn frame_index(&self) -> u64 {
-        self.frame_index
-    }
-
-    fn alpha(&self) -> f32 {
-        self.alpha()
+        if let Some(window) = self.window() {
+            window.as_ref().selection_haptic();
+        }
     }
 }

@@ -1,9 +1,11 @@
 //! Thin platform layer over winit + wgpu. The runner owns the event loop,
 //! window, GPU init, surface lifecycle, and frame timing, and exposes raw winit
-//! events and wgpu types across Desktop, Web, and Android.
+//! events and wgpu types across Desktop, Web, Android, and Headless runs.
 //!
-//! Window-independent rendering can target [`RenderContext`]; native tools can
-//! render through an owning [`HeadlessCtx`] without a window or event loop.
+//! Windowed and headless runs share the exact same [`ChadApp`] trait and [`Ctx`]
+//! type: drive any app headlessly (with real GPU readback and synthetic events,
+//! no Xvfb needed) via [`Headless`], or create a standalone offscreen context
+//! with [`Ctx::headless`].
 //!
 //! Pins **winit 0.31** (via `winit-android-support`) and **wgpu 30**. They are
 //! re-exported as [`chad::winit`](winit) and [`chad::wgpu`](wgpu) — write your
@@ -30,8 +32,6 @@ pub mod winit {
 
 mod config;
 pub use config::*;
-mod render;
-pub use render::*;
 mod ctx;
 pub use ctx::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,6 +102,35 @@ pub(crate) async fn request_adapter_and_device(
         .await
         .map_err(|e| format!("request_device: {e}"))?;
     Ok((adapter, device, queue))
+}
+
+pub(crate) fn advance_timestep<G: ChadApp>(
+    game: &mut G,
+    ctx: &mut Ctx,
+    timestep: Timestep,
+    accumulator: &mut f32,
+    real_dt: f32,
+) {
+    match timestep {
+        Timestep::Variable => {
+            ctx.dt = real_dt;
+            ctx.alpha = 1.0;
+            game.update(ctx);
+        }
+        Timestep::Fixed {
+            hz,
+            max_updates_per_frame,
+        } => {
+            let step = 1.0 / hz.max(1) as f32;
+            *accumulator = (*accumulator + real_dt).min(step * max_updates_per_frame.max(1) as f32);
+            ctx.dt = step;
+            while *accumulator >= step && !ctx.exit {
+                game.update(ctx);
+                *accumulator -= step;
+            }
+            ctx.alpha = *accumulator / step;
+        }
+    }
 }
 
 use winit::event::{DeviceEvent, WindowEvent};

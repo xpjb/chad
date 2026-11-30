@@ -1,8 +1,11 @@
+use crate::ctx::{CtxTarget, WindowTarget};
 use crate::winit::application::ApplicationHandler;
 use crate::winit::event::{DeviceEvent, DeviceId, WindowEvent};
 use crate::winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use crate::winit::window::{Window, WindowAttributes, WindowId};
-use crate::{ChadApp, Config, Ctx, RedrawMode, Timestep, wgpu};
+use crate::{ChadApp, Config, Ctx, RedrawMode, wgpu};
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use crate::Timestep;
 #[cfg(not(target_os = "android"))]
 use std::{cell::Cell, rc::Rc};
 use std::sync::Arc;
@@ -144,8 +147,6 @@ async fn build_ctx(
         .find(|f| f.is_srgb())
         .or_else(|| caps.formats.first().copied())
         .ok_or("surface has no supported formats")?;
-    // WebGPU surfaces only list non-sRGB formats; render through an sRGB view
-    // of the same texture so colors match native. No-op where base is sRGB.
     let surface_format = base_format.add_srgb_suffix();
     let view_formats = if surface_format != base_format {
         vec![surface_format]
@@ -188,7 +189,6 @@ async fn build_ctx(
 
     Ok(BuiltGpu {
         ctx: Ctx {
-            window,
             device,
             queue,
             surface_format,
@@ -196,11 +196,14 @@ async fn build_ctx(
             elapsed: 0.0,
             frame_index: 0,
             focused,
-            surface: Some(surface),
-            surface_config,
-            proxy,
+            target: CtxTarget::Window(WindowTarget {
+                window,
+                surface: Some(surface),
+                surface_config,
+                proxy,
+                surface_dirty: false,
+            }),
             exit: false,
-            surface_dirty: false,
             alpha: 1.0,
             #[cfg(target_os = "android")]
             files_dir,
@@ -268,35 +271,46 @@ struct State<G> {
 #[cfg(target_os = "android")]
 impl<G: ChadApp> State<G> {
     fn attach_surface(&mut self) -> Result<(), String> {
+        let window = self.ctx.window_target().window.clone();
         let surface = self
             .instance
-            .create_surface(self.ctx.window.clone())
+            .create_surface(window.clone())
             .map_err(|error| format!("recreate Android surface: {error}"))?;
         let caps = surface.get_capabilities(&self.adapter);
-        if !caps.formats.contains(&self.ctx.surface_config.format) {
+        if !caps
+            .formats
+            .contains(&self.ctx.window_target().surface_config.format)
+        {
             return Err("Android surface format changed; restart the app".into());
         }
-        let size = self.ctx.window.surface_size();
-        self.ctx.surface_config.width = size.width.max(1);
-        self.ctx.surface_config.height = size.height.max(1);
-        surface.configure(&self.ctx.device, &self.ctx.surface_config);
-        self.ctx.surface = Some(surface);
-        self.ctx.surface_dirty = false;
+        let size = window.surface_size();
+        {
+            let device = &self.ctx.device;
+            let wt = match &mut self.ctx.target {
+                CtxTarget::Window(w) => w,
+                CtxTarget::Headless(_) => unreachable!(),
+            };
+            wt.surface_config.width = size.width.max(1);
+            wt.surface_config.height = size.height.max(1);
+            surface.configure(device, &wt.surface_config);
+            wt.surface = Some(surface);
+            wt.surface_dirty = false;
+        }
         self.last = Instant::now();
         self.ctx.dt = 0.0;
         self.ctx.elapsed = (self.last - self.start).as_secs_f32();
-        self.ctx.focused = self.ctx.window.has_focus();
+        self.ctx.focused = window.has_focus();
         self.refresh_mobile_viewport();
-        log::info!(
-            "Android surface ready: {}x{}",
-            self.ctx.surface_config.width,
-            self.ctx.surface_config.height
-        );
+        let (width, height) = self.ctx.size();
+        log::info!("Android surface ready: {width}x{height}");
         Ok(())
     }
 
     fn refresh_mobile_viewport(&mut self) {
-        let insets = self.ctx.window.safe_area();
+        let (insets, keyboard_visible) = {
+            let window = &self.ctx.window_target().window;
+            (window.safe_area(), window.as_ref().keyboard_visible())
+        };
         let (width, height) = self.ctx.size();
         let viewport = MobileViewport {
             visible: PhysicalRect::new(
@@ -305,7 +319,7 @@ impl<G: ChadApp> State<G> {
                 width.saturating_sub(insets.left.saturating_add(insets.right)) as f32,
                 height.saturating_sub(insets.top.saturating_add(insets.bottom)) as f32,
             ),
-            keyboard_visible: self.ctx.window.as_ref().keyboard_visible(),
+            keyboard_visible,
         };
         if viewport != self.ctx.mobile_viewport {
             self.ctx.mobile_viewport = viewport;
@@ -317,14 +331,17 @@ impl<G: ChadApp> State<G> {
 impl<G: ChadApp> Runner<G> {
     fn finish_init(&mut self, built: BuiltGpu, event_loop: &dyn ActiveEventLoop) {
         let mut ctx = built.ctx;
-        let size = ctx.window.surface_size();
-        if size.width > 0
-            && size.height > 0
-            && (size.width, size.height) != (ctx.surface_config.width, ctx.surface_config.height)
         {
-            ctx.surface_config.width = size.width;
-            ctx.surface_config.height = size.height;
-            ctx.surface_dirty = true;
+            let wt = ctx.window_target_mut();
+            let size = wt.window.surface_size();
+            if size.width > 0
+                && size.height > 0
+                && (size.width, size.height) != (wt.surface_config.width, wt.surface_config.height)
+            {
+                wt.surface_config.width = size.width;
+                wt.surface_config.height = size.height;
+                wt.surface_dirty = true;
+            }
         }
         let Some(init) = self.init.take() else {
             return;
@@ -354,19 +371,17 @@ impl<G: ChadApp> Runner<G> {
                     return;
                 }
                 #[cfg(target_os = "android")]
-                state.ctx.window.request_redraw();
+                state.ctx.request_redraw();
                 #[cfg(not(target_os = "android"))]
                 {
-                    // Drive the first frame directly: hidden desktop windows do
-                    // not reliably receive RedrawRequested before becoming visible.
                     if let Err(e) = Self::tick(state, &self.config) {
                         self.fail(e, event_loop);
                         return;
                     }
                     if !state.shown {
-                        state.ctx.window.set_visible(true);
+                        state.ctx.window_target().window.set_visible(true);
                         state.shown = true;
-                        state.ctx.window.request_redraw();
+                        state.ctx.request_redraw();
                     }
                     if state.ctx.exit {
                         event_loop.exit();
@@ -389,27 +404,13 @@ impl<G: ChadApp> Runner<G> {
         let real_dt = (now - state.last).as_secs_f32().min(cfg.max_dt);
         state.last = now;
         state.ctx.elapsed = (now - state.start).as_secs_f32();
-        match cfg.timestep {
-            Timestep::Variable => {
-                state.ctx.dt = real_dt;
-                state.ctx.alpha = 1.0;
-                state.game.update(&mut state.ctx);
-            }
-            Timestep::Fixed {
-                hz,
-                max_updates_per_frame,
-            } => {
-                let step = 1.0 / hz.max(1) as f32;
-                state.accumulator =
-                    (state.accumulator + real_dt).min(step * max_updates_per_frame.max(1) as f32);
-                state.ctx.dt = step;
-                while state.accumulator >= step && !state.ctx.exit {
-                    state.game.update(&mut state.ctx);
-                    state.accumulator -= step;
-                }
-                state.ctx.alpha = state.accumulator / step;
-            }
-        }
+        crate::advance_timestep(
+            &mut state.game,
+            &mut state.ctx,
+            cfg.timestep,
+            &mut state.accumulator,
+            real_dt,
+        );
     }
 
     fn tick(state: &mut State<G>, cfg: &Config) -> Result<(), String> {
@@ -424,38 +425,52 @@ impl<G: ChadApp> Runner<G> {
 
         let mut frame_retry = false;
         if !state.minimized {
-            if state.ctx.surface_dirty {
-                if let Some(surface) = &state.ctx.surface {
-                    let size = state.ctx.window.surface_size();
-                    if size.width > 0 && size.height > 0 {
-                        state.ctx.surface_config.width = size.width;
-                        state.ctx.surface_config.height = size.height;
+            {
+                let device = &state.ctx.device;
+                let wt = match &mut state.ctx.target {
+                    CtxTarget::Window(w) => w,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    CtxTarget::Headless(_) => unreachable!(),
+                };
+                if wt.surface_dirty {
+                    if let Some(surface) = &wt.surface {
+                        let size = wt.window.surface_size();
+                        if size.width > 0 && size.height > 0 {
+                            wt.surface_config.width = size.width;
+                            wt.surface_config.height = size.height;
+                        }
+                        surface.configure(device, &wt.surface_config);
+                        wt.surface_dirty = false;
                     }
-                    surface.configure(&state.ctx.device, &state.ctx.surface_config);
-                    state.ctx.surface_dirty = false;
                 }
             }
-            let acquired = match state.ctx.surface.as_ref().map(|s| s.get_current_texture()) {
+            let acquired = match state
+                .ctx
+                .window_target()
+                .surface
+                .as_ref()
+                .map(|s| s.get_current_texture())
+            {
                 None => None,
                 Some(wgpu::CurrentSurfaceTexture::Success(frame)) => Some(frame),
                 Some(wgpu::CurrentSurfaceTexture::Suboptimal(frame)) => {
-                    state.ctx.surface_dirty = true;
+                    state.ctx.window_target_mut().surface_dirty = true;
                     Some(frame)
                 }
                 Some(wgpu::CurrentSurfaceTexture::Outdated) => {
-                    state.ctx.surface_dirty = true;
+                    state.ctx.window_target_mut().surface_dirty = true;
                     frame_retry = true;
                     None
                 }
                 Some(wgpu::CurrentSurfaceTexture::Lost) => {
                     #[cfg(target_os = "android")]
                     {
-                        state.ctx.surface = None;
+                        state.ctx.window_target_mut().surface = None;
                         state.attach_surface()?;
                     }
                     #[cfg(not(target_os = "android"))]
                     {
-                        state.ctx.surface_dirty = true;
+                        state.ctx.window_target_mut().surface_dirty = true;
                     }
                     frame_retry = true;
                     None
@@ -481,7 +496,7 @@ impl<G: ChadApp> Runner<G> {
                     ..Default::default()
                 });
                 state.game.frame(&mut state.ctx, &view);
-                state.ctx.window.pre_present_notify();
+                state.ctx.window_target().window.pre_present_notify();
                 state.ctx.queue.present(frame);
                 #[cfg(target_arch = "wasm32")]
                 if state.ctx.frame_index == 0 {
@@ -493,7 +508,7 @@ impl<G: ChadApp> Runner<G> {
                 }
                 state.ctx.frame_index += 1;
                 if !state.shown {
-                    state.ctx.window.set_visible(true);
+                    state.ctx.window_target().window.set_visible(true);
                     state.shown = true;
                 }
             }
@@ -518,7 +533,7 @@ impl<G: ChadApp> Runner<G> {
             && !state.minimized
             && (matches!(cfg.redraw, RedrawMode::Continuous) || frame_retry)
         {
-            state.ctx.window.request_redraw();
+            state.ctx.request_redraw();
         }
         Ok(())
     }
@@ -529,7 +544,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
         #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
         if let Some(state) = &mut self.state {
             #[cfg(target_os = "android")]
-            if state.ctx.surface.is_none() {
+            if state.ctx.window_target().surface.is_none() {
                 if let Err(error) = state.attach_surface() {
                     self.fail(error, event_loop);
                     return;
@@ -538,7 +553,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
                 if state.ctx.exit {
                     event_loop.exit();
                 } else {
-                    state.ctx.window.request_redraw();
+                    state.ctx.request_redraw();
                 }
             }
             return;
@@ -637,7 +652,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
 
     fn destroy_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
         if let Some(state) = &mut self.state {
-            let Some(surface) = state.ctx.surface.take() else {
+            let Some(surface) = state.ctx.window_target_mut().surface.take() else {
                 return;
             };
             drop(surface);
@@ -672,23 +687,34 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
             WindowEvent::SurfaceResized(size) => {
                 state.minimized = size.width == 0 || size.height == 0;
                 if !state.minimized {
-                    state.ctx.surface_config.width = size.width;
-                    state.ctx.surface_config.height = size.height;
-                    state.ctx.surface_dirty = true;
-                    #[cfg(target_os = "android")]
-                    if let Some(surface) = &state.ctx.surface {
-                        surface.configure(&state.ctx.device, &state.ctx.surface_config);
-                        state.ctx.surface_dirty = false;
-                        state.refresh_mobile_viewport();
+                    {
+                        #[cfg(target_os = "android")]
+                        let device = &state.ctx.device;
+                        let wt = match &mut state.ctx.target {
+                            CtxTarget::Window(w) => w,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            CtxTarget::Headless(_) => unreachable!(),
+                        };
+                        wt.surface_config.width = size.width;
+                        wt.surface_config.height = size.height;
+                        wt.surface_dirty = true;
+                        #[cfg(target_os = "android")]
+                        if let Some(surface) = &wt.surface {
+                            surface.configure(device, &wt.surface_config);
+                            wt.surface_dirty = false;
+                        }
                     }
-                    state.ctx.window.request_redraw();
+                    #[cfg(target_os = "android")]
+                    state.refresh_mobile_viewport();
+                    state.ctx.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
-                if state.ctx.surface.is_none() {
+                let wt = state.ctx.window_target();
+                if wt.surface.is_none() {
                     return;
                 }
-                let size = state.ctx.window.surface_size();
+                let size = wt.window.surface_size();
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
@@ -735,8 +761,8 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
             return;
         }
         if let Some(state) = &self.state {
-            if state.ctx.surface.is_some() {
-                state.ctx.window.request_redraw();
+            if state.ctx.window_target().surface.is_some() {
+                state.ctx.request_redraw();
             }
         }
     }

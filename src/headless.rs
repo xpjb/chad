@@ -1,215 +1,105 @@
-use crate::{Config, RenderContext, wgpu};
+use crate::winit::dpi::PhysicalSize;
+use crate::winit::event::{DeviceEvent, WindowEvent};
+use crate::{ChadApp, Config, Ctx, Timestep};
 
-const HEADLESS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-
-/// Native offscreen wgpu context for screenshots, golden images, and render
-/// smoke checks without creating a window, event loop, or surface.
-pub struct HeadlessCtx {
-    /// Raw wgpu device selected from `Config`.
-    pub device: wgpu::Device,
-    /// Raw wgpu queue paired with [`Self::device`].
-    pub queue: wgpu::Queue,
-    /// Format of the owned offscreen target.
-    pub surface_format: wgpu::TextureFormat,
-    /// Caller-controlled simulation step in seconds.
-    pub dt: f32,
-    /// Caller-controlled elapsed time in seconds.
-    pub elapsed: f32,
-    /// Caller-controlled frame number.
-    pub frame_index: u64,
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    size: (u32, u32),
-    alpha: f32,
+/// Headless driver for any [`ChadApp`]. Runs the same app and [`Ctx`] without
+/// creating a window, event loop, or display server connection (no Xvfb needed).
+pub struct Headless<G> {
+    pub app: G,
+    pub ctx: Ctx,
+    timestep: Timestep,
+    max_dt: f32,
+    accumulator: f32,
 }
 
-impl HeadlessCtx {
-    /// Create a default offscreen GPU context with an RGBA8 sRGB target of
-    /// `(width, height)` physical pixels. Zero dimensions are clamped to one.
-    pub fn new(width: u32, height: u32) -> Result<Self, String> {
-        Self::with_config(&Config {
-            size: (width, height),
-            ..Default::default()
+impl<G: ChadApp> Headless<G> {
+    /// Initialize `G` against an offscreen RGBA8 sRGB target sized to
+    /// `config.size` physical pixels, using `config`'s GPU and timestep settings.
+    pub fn new(
+        config: Config,
+        init: impl FnOnce(&mut Ctx) -> Result<G, String>,
+    ) -> Result<Self, String> {
+        let mut ctx = Ctx::headless_with_config(&config)?;
+        let mut app = init(&mut ctx)?;
+        app.resumed(&mut ctx);
+        Ok(Self {
+            app,
+            ctx,
+            timestep: config.timestep,
+            max_dt: config.max_dt,
+            accumulator: 0.0,
         })
     }
 
-    /// Request a GPU using `config`'s size (physical pixels), power preference,
-    /// features, and limits, then create one RGBA8 sRGB render target.
-    pub fn with_config(config: &Config) -> Result<Self, String> {
-        pollster::block_on(async {
-            let descriptor = crate::platform_instance_descriptor(
-                wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-            );
-            let instance = wgpu::Instance::new(descriptor);
-            let (_adapter, device, queue) = crate::request_adapter_and_device(
-                &instance,
-                None,
-                config.power_preference,
-                config.device_features,
-                config.device_limits.clone(),
-                "chad-headless-device",
-            )
-            .await?;
-            let size = clamped_size(config.size);
-            let (texture, view) = create_target(&device, size);
-            Ok(Self {
-                device,
-                queue,
-                surface_format: HEADLESS_FORMAT,
-                texture,
-                view,
-                size,
-                dt: 0.0,
-                elapsed: 0.0,
-                frame_index: 0,
-                alpha: 1.0,
-            })
-        })
-    }
-
-    /// Current offscreen target size in physical pixels.
-    pub fn size(&self) -> (u32, u32) {
-        self.size
-    }
-
-    /// Interpolation factor used by deterministic fixed-step rendering.
-    pub fn alpha(&self) -> f32 {
-        self.alpha
-    }
-
-    /// Set the interpolation factor exposed through [`RenderContext`].
-    pub fn set_alpha(&mut self, alpha: f32) {
-        self.alpha = alpha.clamp(0.0, 1.0);
-    }
-
-    /// The context's owned RGBA8 sRGB render target.
-    pub fn view(&self) -> &wgpu::TextureView {
-        &self.view
-    }
-
-    /// Replace the owned render target. Zero dimensions are clamped to one.
-    pub fn resize(&mut self, size: (u32, u32)) {
-        let size = clamped_size(size);
-        if self.size == size {
-            return;
+    /// Dispatch a synthetic `WindowEvent` with the same bookkeeping as the windowed runner.
+    pub fn event(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Focused(focused) => self.ctx.focused = *focused,
+            WindowEvent::SurfaceResized(size) if size.width > 0 && size.height > 0 => {
+                self.ctx.resize_headless(size.width, size.height);
+            }
+            _ => {}
         }
-        let (texture, view) = create_target(&self.device, size);
-        self.texture = texture;
-        self.view = view;
-        self.size = size;
+        self.app.event(&mut self.ctx, event);
     }
 
-    /// Read the owned target into tightly packed, top-to-bottom RGBA8 pixels.
-    ///
-    /// Call this only after submitting the commands that render the target.
-    pub fn read_rgba8(&self) -> Result<Vec<u8>, String> {
-        let unpadded = self.size.0 * 4;
-        let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("chad-headless-readback"),
-            size: (padded * self.size.1) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("chad-headless-copy"),
-            });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(self.size.1),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.size.0,
-                height: self.size.1,
-                depth_or_array_layers: 1,
-            },
+    /// Dispatch a synthetic `DeviceEvent`.
+    pub fn device_event(&mut self, event: &DeviceEvent) {
+        self.app.device_event(&mut self.ctx, event);
+    }
+
+    /// Resize the offscreen target and deliver `WindowEvent::SurfaceResized`.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        self.ctx.resize_headless(size.0, size.1);
+        self.app.event(
+            &mut self.ctx,
+            &WindowEvent::SurfaceResized(PhysicalSize::new(size.0, size.1)),
         );
-        self.queue.submit([encoder.finish()]);
+    }
 
-        let slice = readback.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("poll headless readback: {error}"))?;
-        let mapped = slice
-            .get_mapped_range()
-            .map_err(|error| format!("map headless readback: {error}"))?;
-        let mut pixels = Vec::with_capacity((unpadded * self.size.1) as usize);
-        for row in 0..self.size.1 {
-            let start = (row * padded) as usize;
-            pixels.extend_from_slice(&mapped[start..start + unpadded as usize]);
+    pub fn set_scale_factor(&mut self, scale: f64) {
+        self.ctx.set_scale_factor(scale);
+    }
+
+    /// Advance simulation by `dt` seconds (applying `Timestep` and `max_dt`),
+    /// then render one frame into the offscreen target unless `ctx.exit()` was called.
+    pub fn step(&mut self, dt: f32) {
+        let real_dt = dt.max(0.0).min(self.max_dt);
+        self.ctx.elapsed += real_dt;
+        crate::advance_timestep(
+            &mut self.app,
+            &mut self.ctx,
+            self.timestep,
+            &mut self.accumulator,
+            real_dt,
+        );
+        if !self.ctx.exit {
+            self.render();
         }
-        Ok(pixels)
-    }
-}
-
-impl RenderContext for HeadlessCtx {
-    fn device(&self) -> &wgpu::Device {
-        &self.device
     }
 
-    fn queue(&self) -> &wgpu::Queue {
-        &self.queue
+    /// Render one frame into the offscreen target without advancing `dt` or calling `update`.
+    pub fn render(&mut self) {
+        let view = self
+            .ctx
+            .headless_view()
+            .expect("Headless always holds an offscreen target")
+            .clone();
+        self.app.frame(&mut self.ctx, &view);
+        self.ctx.frame_index += 1;
     }
 
-    fn format(&self) -> wgpu::TextureFormat {
-        self.surface_format
+    /// Read back tightly packed, top-to-bottom RGBA8 pixels from the last rendered frame.
+    pub fn read_rgba8(&self) -> Result<Vec<u8>, String> {
+        self.ctx.read_rgba8()
     }
 
-    fn size(&self) -> (u32, u32) {
-        self.size()
+    pub fn exited(&self) -> bool {
+        self.ctx.exit
     }
 
-    fn dt(&self) -> f32 {
-        self.dt
+    pub fn take_woken(&self) -> bool {
+        self.ctx.take_woken()
     }
-
-    fn elapsed(&self) -> f32 {
-        self.elapsed
-    }
-
-    fn frame_index(&self) -> u64 {
-        self.frame_index
-    }
-
-    fn alpha(&self) -> f32 {
-        self.alpha()
-    }
-}
-
-fn clamped_size(size: (u32, u32)) -> (u32, u32) {
-    (size.0.max(1), size.1.max(1))
-}
-
-fn create_target(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("chad-headless-target"),
-        size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: HEADLESS_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
 }

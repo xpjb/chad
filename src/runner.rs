@@ -421,17 +421,11 @@ impl<G: ChadApp> Runner<G> {
         cfg: &Config,
         event_loop: &dyn ActiveEventLoop,
     ) -> Result<(), String> {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        let tick_start = Instant::now();
-        #[cfg(target_os = "android")]
-        state.refresh_mobile_viewport();
-        Self::advance(state, cfg, event_loop);
-        if state.ctx.exit {
-            return Ok(());
-        }
-
+        // Acquire the swapchain texture before sampling frame time and running
+        // `update`, so any VSync wait in `get_current_texture` happens before
+        // `dt` is measured rather than injecting jitter between `update` and `present`.
         let mut frame_retry = false;
-        if !state.minimized {
+        let acquired = if !state.minimized {
             {
                 let device = &state.ctx.device;
                 let wt = match &mut state.ctx.target {
@@ -451,7 +445,7 @@ impl<G: ChadApp> Runner<G> {
                     }
                 }
             }
-            let acquired = match state
+            match state
                 .ctx
                 .window_target()
                 .surface
@@ -496,28 +490,41 @@ impl<G: ChadApp> Runner<G> {
                         None
                     }
                 }
-            };
-            if let Some(frame) = acquired {
-                let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-                    format: Some(state.ctx.surface_format),
-                    ..Default::default()
-                });
-                state.ctx.with_event_loop(event_loop, |ctx| state.game.frame(ctx, &view));
-                state.ctx.window_target().window.pre_present_notify();
-                state.ctx.queue.present(frame);
-                #[cfg(target_arch = "wasm32")]
-                if state.ctx.frame_index == 0 {
-                    if let (Some(window), Ok(event)) =
-                        (web_sys::window(), web_sys::Event::new("chad-ready"))
-                    {
-                        let _ = window.dispatch_event(&event);
-                    }
+            }
+        } else {
+            None
+        };
+
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        let tick_start = Instant::now();
+        #[cfg(target_os = "android")]
+        state.refresh_mobile_viewport();
+        Self::advance(state, cfg, event_loop);
+        if state.ctx.exit {
+            drop(acquired);
+            return Ok(());
+        }
+
+        if let Some(frame) = acquired {
+            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(state.ctx.surface_format),
+                ..Default::default()
+            });
+            state.ctx.with_event_loop(event_loop, |ctx| state.game.frame(ctx, &view));
+            state.ctx.window_target().window.pre_present_notify();
+            state.ctx.queue.present(frame);
+            #[cfg(target_arch = "wasm32")]
+            if state.ctx.frame_index == 0 {
+                if let (Some(window), Ok(event)) =
+                    (web_sys::window(), web_sys::Event::new("chad-ready"))
+                {
+                    let _ = window.dispatch_event(&event);
                 }
-                state.ctx.frame_index += 1;
-                if !state.shown {
-                    state.ctx.window_target().window.set_visible(true);
-                    state.shown = true;
-                }
+            }
+            state.ctx.frame_index += 1;
+            if !state.shown {
+                state.ctx.window_target().window.set_visible(true);
+                state.shown = true;
             }
         }
 

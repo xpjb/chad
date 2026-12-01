@@ -40,8 +40,8 @@ pub struct Config {
     /// Exact present mode override for those who know what they want.
     pub present_mode: Option<wgpu::PresentMode>,
     /// Desired maximum number of monitor refreshes between acquiring a surface
-    /// texture and presenting it. `1` prioritizes latency; higher values allow
-    /// more CPU/GPU overlap. Backends may clamp this hint to their supported range.
+    /// texture and presenting it. `2` allows CPU/GPU overlap (triple buffering)
+    /// without stalling on VSync; `1` minimizes latency at higher stutter risk.
     pub desired_maximum_frame_latency: u32,
     /// Hybrid sleep/spin frame limiter on desktop; mostly for vsync-off, menus, and battery.
     pub max_fps: Option<u32>,
@@ -73,7 +73,7 @@ impl Default for Config {
             icon: None,
             vsync: true,
             present_mode: None,
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency: 2,
             max_fps: None,
             timestep: Timestep::Variable,
             redraw: RedrawMode::Continuous,

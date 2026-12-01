@@ -203,6 +203,7 @@ async fn build_ctx(
                 proxy,
                 surface_dirty: false,
             }),
+            active_event_loop: None,
             exit: false,
             alpha: 1.0,
             #[cfg(target_os = "android")]
@@ -346,7 +347,7 @@ impl<G: ChadApp> Runner<G> {
         let Some(init) = self.init.take() else {
             return;
         };
-        match init(&mut ctx) {
+        match ctx.with_event_loop(event_loop, init) {
             Ok(game) => {
                 let now = Instant::now();
                 self.state = Some(State {
@@ -365,7 +366,7 @@ impl<G: ChadApp> Runner<G> {
                 let state = self.state.as_mut().unwrap();
                 #[cfg(target_os = "android")]
                 state.refresh_mobile_viewport();
-                state.game.resumed(&mut state.ctx);
+                state.ctx.with_event_loop(event_loop, |ctx| state.game.resumed(ctx));
                 if state.ctx.exit {
                     event_loop.exit();
                     return;
@@ -374,7 +375,7 @@ impl<G: ChadApp> Runner<G> {
                 state.ctx.request_redraw();
                 #[cfg(not(target_os = "android"))]
                 {
-                    if let Err(e) = Self::tick(state, &self.config) {
+                    if let Err(e) = Self::tick(state, &self.config, event_loop) {
                         self.fail(e, event_loop);
                         return;
                     }
@@ -399,26 +400,32 @@ impl<G: ChadApp> Runner<G> {
         event_loop.exit();
     }
 
-    fn advance(state: &mut State<G>, cfg: &Config) {
+    fn advance(state: &mut State<G>, cfg: &Config, event_loop: &dyn ActiveEventLoop) {
         let now = Instant::now();
         let real_dt = (now - state.last).as_secs_f32().min(cfg.max_dt);
         state.last = now;
         state.ctx.elapsed = (now - state.start).as_secs_f32();
-        crate::advance_timestep(
-            &mut state.game,
-            &mut state.ctx,
-            cfg.timestep,
-            &mut state.accumulator,
-            real_dt,
-        );
+        state.ctx.with_event_loop(event_loop, |ctx| {
+            crate::advance_timestep(
+                &mut state.game,
+                ctx,
+                cfg.timestep,
+                &mut state.accumulator,
+                real_dt,
+            );
+        });
     }
 
-    fn tick(state: &mut State<G>, cfg: &Config) -> Result<(), String> {
+    fn tick(
+        state: &mut State<G>,
+        cfg: &Config,
+        event_loop: &dyn ActiveEventLoop,
+    ) -> Result<(), String> {
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         let tick_start = Instant::now();
         #[cfg(target_os = "android")]
         state.refresh_mobile_viewport();
-        Self::advance(state, cfg);
+        Self::advance(state, cfg, event_loop);
         if state.ctx.exit {
             return Ok(());
         }
@@ -495,7 +502,7 @@ impl<G: ChadApp> Runner<G> {
                     format: Some(state.ctx.surface_format),
                     ..Default::default()
                 });
-                state.game.frame(&mut state.ctx, &view);
+                state.ctx.with_event_loop(event_loop, |ctx| state.game.frame(ctx, &view));
                 state.ctx.window_target().window.pre_present_notify();
                 state.ctx.queue.present(frame);
                 #[cfg(target_arch = "wasm32")]
@@ -549,7 +556,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
                     self.fail(error, event_loop);
                     return;
                 }
-                state.game.resumed(&mut state.ctx);
+                state.ctx.with_event_loop(event_loop, |ctx| state.game.resumed(ctx));
                 if state.ctx.exit {
                     event_loop.exit();
                 } else {
@@ -659,7 +666,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
             state.ctx.elapsed = (Instant::now() - state.start).as_secs_f32();
             state.ctx.dt = 0.0;
             state.ctx.focused = false;
-            state.game.suspended(&mut state.ctx);
+            state.ctx.with_event_loop(event_loop, |ctx| state.game.suspended(ctx));
             log::info!("surface suspended");
             if state.ctx.exit {
                 event_loop.exit();
@@ -718,7 +725,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
                 if size.width == 0 || size.height == 0 {
                     return;
                 }
-                if let Err(e) = Self::tick(state, &self.config) {
+                if let Err(e) = Self::tick(state, &self.config, event_loop) {
                     self.fail(e, event_loop);
                     return;
                 }
@@ -729,7 +736,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
             }
             _ => {}
         }
-        state.game.event(&mut state.ctx, &event);
+        state.ctx.with_event_loop(event_loop, |ctx| state.game.event(ctx, &event));
         if state.ctx.exit {
             event_loop.exit();
         }
@@ -742,7 +749,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
         event: DeviceEvent,
     ) {
         let Some(state) = &mut self.state else { return };
-        state.game.device_event(&mut state.ctx, &event);
+        state.ctx.with_event_loop(event_loop, |ctx| state.game.device_event(ctx, &event));
         if state.ctx.exit {
             event_loop.exit();
         }
@@ -779,8 +786,8 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
             return TextInputResponse::Unsupported;
         };
         let response = state
-            .game
-            .text_input_request(&mut state.ctx, session_id, request);
+            .ctx
+            .with_event_loop(event_loop, |ctx| state.game.text_input_request(ctx, session_id, request));
         if state.ctx.exit {
             event_loop.exit();
         }
@@ -796,7 +803,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
         let Some(state) = &mut self.state else {
             return BackResponse::SystemDefault;
         };
-        let handled = state.game.back_requested(&mut state.ctx);
+        let handled = state.ctx.with_event_loop(event_loop, |ctx| state.game.back_requested(ctx));
         if state.ctx.exit {
             event_loop.exit();
         }
@@ -812,7 +819,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
         {
             let Some(state) = &mut self.state else { return };
             if state.minimized && self.config.update_while_minimized {
-                Self::advance(state, &self.config);
+                Self::advance(state, &self.config, event_loop);
                 if state.ctx.exit {
                     event_loop.exit();
                     return;

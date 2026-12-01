@@ -1,4 +1,4 @@
-use crate::winit::event_loop::EventLoopProxy;
+use crate::winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use crate::winit::monitor::Fullscreen;
 use crate::winit::window::Window;
 #[cfg(target_os = "android")]
@@ -86,6 +86,7 @@ pub struct Ctx {
     pub focused: bool,
 
     pub(crate) target: CtxTarget,
+    pub(crate) active_event_loop: Option<*const (dyn ActiveEventLoop + 'static)>,
     pub(crate) exit: bool,
     pub(crate) alpha: f32,
     #[cfg(target_os = "android")]
@@ -104,6 +105,42 @@ impl Ctx {
             #[cfg(not(target_arch = "wasm32"))]
             CtxTarget::Headless(_) => None,
         }
+    }
+
+    /// Active winit event loop during runner callbacks (for e.g. data transfer /
+    /// drag-and-drop, clipboard, and monitor queries), or `None` headlessly.
+    pub fn event_loop(&self) -> Option<&dyn ActiveEventLoop> {
+        // SAFETY: `active_event_loop` is only set for the dynamic scope of a
+        // runner callback via `with_event_loop`, and cleared by its `Drop` guard
+        // before the `ActiveEventLoop` borrow ends. The returned reference's
+        // lifetime is bounded by `&self`, which cannot outlive that scope.
+        self.active_event_loop.map(|ptr| unsafe { &*ptr })
+    }
+
+    pub(crate) fn with_event_loop<R>(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        struct Guard<'a> {
+            ctx: &'a mut Ctx,
+            prev: Option<*const (dyn ActiveEventLoop + 'static)>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.ctx.active_event_loop = self.prev;
+            }
+        }
+        // SAFETY: lifetime erasure is strictly bounded to `Guard`'s scope on
+        // the current stack frame and restored on exit or unwind.
+        let erased: *const (dyn ActiveEventLoop + 'static) = unsafe {
+            std::mem::transmute::<*const dyn ActiveEventLoop, *const (dyn ActiveEventLoop + 'static)>(
+                event_loop as *const dyn ActiveEventLoop,
+            )
+        };
+        let prev = self.active_event_loop.replace(erased);
+        let guard = Guard { ctx: self, prev };
+        f(guard.ctx)
     }
 
     pub(crate) fn window_target(&self) -> &WindowTarget {
@@ -247,6 +284,7 @@ impl Ctx {
                     scale_factor: 1.0,
                     woken: Arc::new(AtomicBool::new(false)),
                 }),
+                active_event_loop: None,
                 exit: false,
                 alpha: 1.0,
                 #[cfg(target_os = "android")]

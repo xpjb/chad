@@ -102,7 +102,7 @@ Implement `ChadApp` and export the JNI bridge once from the Android `cdylib`:
 chad::android_entry!(MyApp, chad::Config::default(), |ctx| MyApp::new(ctx));
 ```
 
-Package the Java sources under `android/java/org/rustwindowing/winit` and name
+Package the Java sources from `winit-android`'s `java/org/rustwindowing/winit` and name
 `org.rustwindowing.winit.WinitActivity` in the manifest. The Java Activity owns lifecycle, a
 `SurfaceView`, Choreographer scheduling, Back dispatch, pointer history/timestamps, keyboard
 dispatch, insets, and a real `InputConnection`.

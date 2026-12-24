@@ -225,6 +225,8 @@ pub struct Runner<G> {
     config: Config,
     init: Option<InitFn<G>>,
     state: Option<State<G>>,
+    #[cfg(target_os = "android")]
+    crash_log_path: Option<PathBuf>,
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     init_error: Rc<Cell<Option<String>>>,
     #[cfg(target_arch = "wasm32")]
@@ -251,6 +253,7 @@ impl<G> Runner<G> {
             config,
             init: Some(Box::new(init)),
             state: None,
+            crash_log_path: None,
         }
     }
 }
@@ -395,6 +398,10 @@ impl<G: ChadApp> Runner<G> {
 
     fn fail(&mut self, e: String, event_loop: &dyn ActiveEventLoop) {
         log::error!("init failed: {e}");
+        #[cfg(target_os = "android")]
+        if let Some(path) = &self.crash_log_path {
+            let _ = std::fs::write(path, format!("init failed: {e}\n"));
+        }
         #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
         self.init_error.set(Some(e));
         event_loop.exit();
@@ -642,6 +649,26 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
         {
             #[cfg(target_os = "android")]
             let files_dir = event_loop.files_dir().to_path_buf();
+            #[cfg(target_os = "android")]
+            if let Some(configured) = self.config.crash_log.as_ref() {
+                let path = if configured.is_relative() {
+                    files_dir.join(configured)
+                } else {
+                    configured.clone()
+                };
+                self.crash_log_path = Some(path.clone());
+                static HOOK_ONCE: std::sync::Once = std::sync::Once::new();
+                HOOK_ONCE.call_once(|| {
+                    let prev = std::panic::take_hook();
+                    std::panic::set_hook(Box::new(move |info| {
+                        let backtrace = std::backtrace::Backtrace::force_capture();
+                        let report = format!("{info}\n\nbacktrace:\n{backtrace}\n");
+                        log::error!("{report}");
+                        let _ = std::fs::write(&path, report);
+                        prev(info);
+                    }));
+                });
+            }
             match pollster::block_on(build_ctx(
                 opts,
                 window,

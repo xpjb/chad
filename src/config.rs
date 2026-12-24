@@ -55,8 +55,8 @@ pub struct Config {
     pub device_features: wgpu::Features,
     pub device_limits: wgpu::Limits,
 
-    /// Desktop crash-log path. `None` disables the native panic hook. Ignored
-    /// on Web and Android.
+    /// Crash-log path on desktop and Android (`None` disables the panic hook).
+    /// Relative paths resolve against `files_dir` on Android. Ignored on Web.
     pub crash_log: Option<PathBuf>,
     /// Install the default logger: `env_logger` on native/Android, `console_log` on Web.
     pub init_logging: bool,

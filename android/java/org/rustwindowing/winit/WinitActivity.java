@@ -33,6 +33,7 @@ import java.util.List;
  */
 public class WinitActivity extends Activity
         implements SurfaceHolder.Callback, Choreographer.FrameCallback {
+    private static boolean crashHandlerInstalled;
     private WinitSurfaceView surfaceView;
     private long nativeHandle;
     private boolean framePosted;
@@ -64,9 +65,60 @@ public class WinitActivity extends Activity
         return "main";
     }
 
+    protected String crashLogFileName() {
+        try {
+            android.content.pm.ActivityInfo info =
+                    getPackageManager()
+                            .getActivityInfo(
+                                    getComponentName(),
+                                    android.content.pm.PackageManager.GET_META_DATA);
+            if (info.metaData != null && info.metaData.containsKey("chad.crash_log")) {
+                String configured = info.metaData.getString("chad.crash_log");
+                return (configured == null || configured.isEmpty()) ? null : configured;
+            }
+        } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+        }
+        return "crash.log";
+    }
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        if (!crashHandlerInstalled) {
+            String crashLog = crashLogFileName();
+            if (crashLog != null && !crashLog.isEmpty()) {
+                crashHandlerInstalled = true;
+                final java.io.File crashFile =
+                        new java.io.File(crashLog).isAbsolute()
+                                ? new java.io.File(crashLog)
+                                : new java.io.File(getFilesDir(), crashLog);
+                final Thread.UncaughtExceptionHandler previous =
+                        Thread.getDefaultUncaughtExceptionHandler();
+                Thread.setDefaultUncaughtExceptionHandler(
+                        (thread, throwable) -> {
+                            try (java.io.PrintWriter out =
+                                    new java.io.PrintWriter(new java.io.FileWriter(crashFile, false))) {
+                                out.println("java uncaught exception on thread " + thread.getName());
+                                out.println(
+                                        "device: "
+                                                + Build.MANUFACTURER
+                                                + " "
+                                                + Build.MODEL
+                                                + " (Android "
+                                                + Build.VERSION.RELEASE
+                                                + ", API "
+                                                + Build.VERSION.SDK_INT
+                                                + ")");
+                                out.println();
+                                throwable.printStackTrace(out);
+                            } catch (Throwable ignored) {
+                            }
+                            if (previous != null) {
+                                previous.uncaughtException(thread, throwable);
+                            }
+                        });
+            }
+        }
         System.loadLibrary(nativeLibraryName());
 
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -773,14 +825,14 @@ public class WinitActivity extends Activity
         }
 
         private static long eventTimeNanos(MotionEvent event) {
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (Build.VERSION.SDK_INT >= 34) {
                 return event.getEventTimeNanos();
             }
             return event.getEventTime() * 1_000_000L;
         }
 
         private static long historicalEventTimeNanos(MotionEvent event, int position) {
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (Build.VERSION.SDK_INT >= 34) {
                 return event.getHistoricalEventTimeNanos(position);
             }
             return event.getHistoricalEventTime(position) * 1_000_000L;

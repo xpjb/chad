@@ -77,8 +77,16 @@ impl<T: Copy> KineticScroll<T> {
             return;
         }
         let Some(time) = time else { return };
-        if self.samples.last().is_some_and(|(last, _)| *last > time) {
-            return;
+        if let Some(&(last_time, last_pos)) = self.samples.last() {
+            if last_time > time {
+                return;
+            }
+            if time.saturating_sub(last_time) > Duration::from_millis(40) {
+                self.samples.clear();
+                if (position - last_pos).abs() > 0.5 {
+                    self.samples.push((last_time, last_pos));
+                }
+            }
         }
         if self.samples.last().is_some_and(|(last, _)| *last == time) {
             if let Some(last) = self.samples.last_mut() {
@@ -111,7 +119,17 @@ impl<T: Copy> KineticScroll<T> {
             self.cancel();
             return false;
         }
-        self.sample(touch_id, position, time);
+        if let (Some(time), Some(&(last_time, last_pos))) = (time, self.samples.last()) {
+            if time.saturating_sub(last_time) > Duration::from_millis(80) {
+                self.cancel();
+                return false;
+            }
+            if (position - last_pos).abs() > 0.5 {
+                self.sample(touch_id, position, Some(time));
+            }
+        } else {
+            self.sample(touch_id, position, time);
+        }
         let Some(finger_velocity) = estimated_velocity(&self.samples) else {
             self.cancel();
             return false;
@@ -262,5 +280,23 @@ mod tests {
         ];
         let velocity = estimated_velocity(&samples).unwrap();
         assert!((velocity + 1_000.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn pause_before_lift_cancels_fling_and_pause_before_flick_resets_stale_samples() {
+        let started = Instant::now();
+        let mut paused = KineticScroll::default();
+        paused.begin(1, 1, 200.0, Some(Duration::from_millis(1_000)));
+        paused.sample(1, 100.0, Some(Duration::from_millis(1_020)));
+        assert!(!paused.release(1, true, 100.0, Some(Duration::from_millis(1_120)), 1.0, started));
+
+        let mut flick = KineticScroll::default();
+        flick.begin(1, 2, 500.0, Some(Duration::from_millis(1_000)));
+        flick.sample(2, 500.0, Some(Duration::from_millis(1_060)));
+        flick.sample(2, 420.0, Some(Duration::from_millis(1_076)));
+        flick.sample(2, 340.0, Some(Duration::from_millis(1_092)));
+        assert!(flick.release(2, true, 340.0, Some(Duration::from_millis(1_100)), 1.0, started));
+        let (_, delta) = flick.step(started + Duration::from_millis(16)).unwrap();
+        assert!(delta > 40.0, "expected strong initial fling delta, got {delta}");
     }
 }

@@ -22,12 +22,12 @@ pollster = "0.4"
 env_logger = "0.11"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-winit = { git = "https://github.com/xpjb/winit-android-support.git", rev = "350d42a800011957fe80e4e5c2cb19a43740109a" }
+winit = { git = "https://github.com/xpjb/winit-android-support.git", rev = "fe8e8b800af988c3b36213358b97adc3245e88a2" }
 
 [target.'cfg(target_os = "android")'.dependencies]
-winit_android_support = { package = "winit-android", git = "https://github.com/xpjb/winit-android-support.git", rev = "350d42a800011957fe80e4e5c2cb19a43740109a", default-features = false, features = ["java-activity"] }
-winit_core_android_support = { package = "winit-core", git = "https://github.com/xpjb/winit-android-support.git", rev = "350d42a800011957fe80e4e5c2cb19a43740109a" }
-dpi_android_support = { package = "dpi", git = "https://github.com/xpjb/winit-android-support.git", rev = "350d42a800011957fe80e4e5c2cb19a43740109a" }
+winit_android_support = { package = "winit-android", git = "https://github.com/xpjb/winit-android-support.git", rev = "fe8e8b800af988c3b36213358b97adc3245e88a2", default-features = false, features = ["java-activity"] }
+winit_core_android_support = { package = "winit-core", git = "https://github.com/xpjb/winit-android-support.git", rev = "fe8e8b800af988c3b36213358b97adc3245e88a2" }
+dpi_android_support = { package = "dpi", git = "https://github.com/xpjb/winit-android-support.git", rev = "fe8e8b800af988c3b36213358b97adc3245e88a2" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

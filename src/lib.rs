@@ -41,6 +41,8 @@ pub use headless::*;
 mod runner;
 #[cfg(not(target_os = "android"))]
 pub use runner::run;
+mod scroll;
+pub use scroll::KineticScroll;
 #[cfg(target_os = "android")]
 pub mod android;
 

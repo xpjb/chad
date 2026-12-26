@@ -11,11 +11,24 @@ keywords = ["gamedev", "wgpu", "winit", "graphics", "windowing"]
 categories = ["game-development", "graphics", "rendering"]
 exclude = ["/.github", "/gallery", "/scripts"]
 
+[features]
+gles = ["wgpu/gles"]
+vulkan = ["wgpu/vulkan"]
+
 [dependencies]
 # Re-exported as chad::winit / chad::wgpu; their majors are chad's public API.
-wgpu = "30"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 log = "0.4"
 web-time = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
@@ -30,6 +43,7 @@ winit_core_android_support = { package = "winit-core", git = "https://github.com
 dpi_android_support = { package = "dpi", git = "https://github.com/xpjb/winit-android-support.git", rev = "0b41e88e78a7e6fc909f0c4271af5c1741619aac" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["webgpu"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 console_log = "1"

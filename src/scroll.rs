@@ -1,7 +1,136 @@
-//! AOSP OverScroller spline fling + timestamped velocity estimator.
+//! AOSP OverScroller spline fling + timestamped velocity estimator,
+//! plus canonical desktop/web wheel classification and 1-pole discrete wheel smoothing.
 
+use crate::winit::event::MouseScrollDelta;
 use std::{sync::OnceLock, time::Duration};
 use web_time::Instant;
+
+/// Classifies discrete mouse-wheel notches vs precision touchpad / high-resolution
+/// wheel streams. Returns physical-pixel scroll-offset deltas `(dx, dy, precise)`
+/// where positive `dy` scrolls down (increases `scroll_y`) and positive `dx` scrolls right.
+#[derive(Default)]
+pub struct WheelDecoder {
+    precision: Option<Instant>,
+}
+
+impl WheelDecoder {
+    const PRECISION_WINDOW: Duration = Duration::from_millis(400);
+
+    pub fn decode(
+        &mut self,
+        delta: &MouseScrollDelta,
+        scale: f32,
+        dpr: f32,
+        now: Instant,
+    ) -> (f32, f32, bool) {
+        let in_burst = self
+            .precision
+            .is_some_and(|last| now.saturating_duration_since(last) < Self::PRECISION_WINDOW);
+        let fractional = |v: f32| (v - v.round()).abs() > 0.001;
+        let (dx, dy, precise) = match *delta {
+            MouseScrollDelta::LineDelta(x, y) => {
+                let is_precise =
+                    fractional(x) || fractional(y) || (x != 0.0 && y != 0.0) || in_burst;
+                (-x * 48.0 * scale, -y * 48.0 * scale, is_precise)
+            }
+            MouseScrollDelta::PixelDelta(p) => {
+                let px = -p.x as f32;
+                let py = -p.y as f32;
+                let is_precise = if cfg!(target_arch = "wasm32") {
+                    if in_burst || px.abs() > 0.01 {
+                        true
+                    } else {
+                        let ly = (py / dpr.max(0.5)).abs();
+                        let rounded = ly.round() as i32;
+                        let looks_like_notch = ly >= 48.0
+                            && (ly - ly.round()).abs() < 0.02
+                            && (rounded % 10 == 0 || rounded % 12 == 0 || rounded == 53);
+                        !looks_like_notch
+                    }
+                } else {
+                    true
+                };
+                (px, py, is_precise)
+            }
+            _ => (0.0, 0.0, false),
+        };
+        if precise {
+            self.precision = Some(now);
+        }
+        (dx, dy, precise)
+    }
+}
+
+/// One-axis discrete mouse-wheel smoother driven by `ctx.dt`.
+///
+/// Precision streams pass straight through without synthetic momentum. Discrete wheel
+/// notches accumulate onto a target and decay with a crisp 32 ms 1-pole exponential
+/// without resetting any clock when additional notches arrive mid-flight.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct WheelScroll {
+    target: Option<f32>,
+}
+
+impl WheelScroll {
+    const TAU_SECS: f32 = 0.032;
+
+    pub fn active(&self) -> bool {
+        self.target.is_some()
+    }
+
+    pub fn target(&self) -> Option<f32> {
+        self.target
+    }
+
+    pub fn stop(&mut self) {
+        self.target = None;
+    }
+
+    pub fn shift(&mut self, delta: f32, max: f32) {
+        if let Some(target) = &mut self.target {
+            *target = (*target + delta).clamp(0.0, max.max(0.0));
+        }
+    }
+
+    pub fn scroll(&mut self, value: f32, max: f32, amount: f32, precise: bool) -> f32 {
+        if !amount.is_finite() || amount == 0.0 {
+            return value;
+        }
+        let max = max.max(0.0);
+        if precise {
+            self.target = None;
+            return (value + amount).clamp(0.0, max);
+        }
+        let current_target = self.target.unwrap_or(value);
+        let base = if (current_target - value) * amount < 0.0 {
+            value
+        } else {
+            current_target
+        };
+        let next_target = (base + amount).clamp(0.0, max);
+        self.target = (next_target != value).then_some(next_target);
+        value
+    }
+
+    pub fn advance(&mut self, value: f32, max: f32, dt: f32, scale: f32) -> f32 {
+        let Some(target) = self.target else {
+            return value;
+        };
+        let target = target.clamp(0.0, max.max(0.0));
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        let mut next = value + (target - value) * -(-dt / Self::TAU_SECS).exp_m1();
+        let settled = (target - next).abs() < 0.25 * scale.max(0.5);
+        if settled {
+            next = target;
+        }
+        self.target = (!settled).then_some(target);
+        next
+    }
+}
 
 const FLING_FRICTION: f32 = 0.010;
 const FLING_INFLEXION: f32 = 0.35;
@@ -298,5 +427,42 @@ mod tests {
         assert!(flick.release(2, true, 340.0, Some(Duration::from_millis(1_100)), 1.0, started));
         let (_, delta) = flick.step(started + Duration::from_millis(16)).unwrap();
         assert!(delta > 40.0, "expected strong initial fling delta, got {delta}");
+    }
+
+    #[test]
+    fn wheel_scroll_accumulates_without_dip_and_interrupts_on_reversal() {
+        let mut wheel = WheelScroll::default();
+        let mut y = wheel.scroll(500.0, 2000.0, 144.0, false);
+        assert_eq!(y, 500.0);
+        assert_eq!(wheel.target(), Some(644.0));
+        let dt = 1.0 / 60.0;
+        let step1 = wheel.advance(y, 2000.0, dt, 1.0) - y;
+        y += step1;
+        // Adding a second notch mid-flight must accelerate, never dip.
+        let y_after_input = wheel.scroll(y, 2000.0, 144.0, false);
+        assert_eq!(y_after_input, y);
+        assert_eq!(wheel.target(), Some(788.0));
+        let step2 = wheel.advance(y, 2000.0, dt, 1.0) - y;
+        assert!(step2 > step1, "expected mid-flight second notch to accelerate: step1={step1}, step2={step2}");
+        y += step2;
+        // Reversal discards old target and aims from current displayed position.
+        wheel.scroll(y, 2000.0, -144.0, false);
+        assert!((wheel.target().unwrap() - (y - 144.0)).abs() < 0.01);
+        for _ in 0..30 {
+            y = wheel.advance(y, 2000.0, dt, 1.0);
+        }
+        assert!(!wheel.active());
+    }
+
+    #[test]
+    fn wheel_decoder_latches_precision_streams_for_400ms() {
+        let mut dec = WheelDecoder::default();
+        let t0 = Instant::now();
+        let (dx, dy, precise) = dec.decode(&MouseScrollDelta::LineDelta(0.0, -1.0), 1.0, 1.0, t0);
+        assert_eq!((dx, dy, precise), (0.0, 48.0, false));
+        let (_, _, precise) = dec.decode(&MouseScrollDelta::LineDelta(0.0, -0.25), 1.0, 1.0, t0);
+        assert!(precise);
+        assert!(dec.decode(&MouseScrollDelta::LineDelta(0.0, -1.0), 1.0, 1.0, t0 + Duration::from_millis(300)).2);
+        assert!(!dec.decode(&MouseScrollDelta::LineDelta(0.0, -1.0), 1.0, 1.0, t0 + Duration::from_millis(750)).2);
     }
 }

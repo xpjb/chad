@@ -5,6 +5,7 @@ use crate::winit::window::Window;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 use std::sync::Arc;
 
 #[cfg(target_os = "android")]
@@ -51,6 +52,8 @@ pub(crate) struct WindowTarget {
     pub(crate) surface_config: wgpu::SurfaceConfiguration,
     pub(crate) proxy: EventLoopProxy,
     pub(crate) surface_dirty: bool,
+    pub(crate) redraw_requested: Cell<bool>,
+    pub(crate) refresh_period_secs: Option<f32>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -194,8 +197,55 @@ impl Ctx {
 
     /// Schedule a frame (meaningful under `RedrawMode::OnDemand`; no-op headless).
     pub fn request_redraw(&self) {
-        if let Some(window) = self.window() {
-            window.request_redraw();
+        match &self.target {
+            CtxTarget::Window(w) => {
+                w.redraw_requested.set(true);
+                w.window.request_redraw();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => {}
+        }
+    }
+
+    /// Monitor refresh interval in seconds (e.g. `1/60`, `1/144`), falling back to 60 Hz.
+    pub fn refresh_period(&self) -> f32 {
+        match &self.target {
+            CtxTarget::Window(w) => w.refresh_period_secs.unwrap_or(1.0 / 60.0),
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => 1.0 / 60.0,
+        }
+    }
+
+    pub(crate) fn known_refresh_period(&self) -> Option<f32> {
+        match &self.target {
+            CtxTarget::Window(w) => w.refresh_period_secs,
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => None,
+        }
+    }
+
+    pub(crate) fn refresh_monitor_period(&mut self) {
+        match &mut self.target {
+            CtxTarget::Window(w) => {
+                w.refresh_period_secs = w
+                    .window
+                    .current_monitor()
+                    .and_then(|m| m.current_video_mode())
+                    .and_then(|m| m.refresh_rate_millihertz())
+                    .map(|r| r.get())
+                    .filter(|mhz| (20_000..=500_000).contains(mhz))
+                    .map(|mhz| 1000.0 / mhz as f32);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => {}
+        }
+    }
+
+    pub(crate) fn take_redraw_requested(&self) -> bool {
+        match &self.target {
+            CtxTarget::Window(w) => w.redraw_requested.replace(false),
+            #[cfg(not(target_arch = "wasm32"))]
+            CtxTarget::Headless(_) => false,
         }
     }
 

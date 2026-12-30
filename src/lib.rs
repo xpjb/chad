@@ -42,7 +42,7 @@ mod runner;
 #[cfg(not(target_os = "android"))]
 pub use runner::run;
 mod scroll;
-pub use scroll::KineticScroll;
+pub use scroll::{KineticScroll, WheelDecoder, WheelScroll};
 #[cfg(target_os = "android")]
 pub mod android;
 

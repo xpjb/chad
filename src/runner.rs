@@ -6,8 +6,9 @@ use crate::winit::window::{Window, WindowAttributes, WindowId};
 use crate::{ChadApp, Config, Ctx, RedrawMode, wgpu};
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::Timestep;
+use std::cell::Cell;
 #[cfg(not(target_os = "android"))]
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use std::time::Duration;
@@ -187,32 +188,37 @@ async fn build_ctx(
         keyboard_visible: false,
     };
 
+    let mut ctx = Ctx {
+        device,
+        queue,
+        surface_format,
+        dt: 0.0,
+        elapsed: 0.0,
+        frame_index: 0,
+        focused,
+        target: CtxTarget::Window(WindowTarget {
+            window,
+            surface: Some(surface),
+            surface_config,
+            proxy,
+            surface_dirty: false,
+            redraw_requested: Cell::new(false),
+            refresh_period_secs: None,
+        }),
+        active_event_loop: None,
+        exit: false,
+        alpha: 1.0,
+        #[cfg(target_os = "android")]
+        files_dir,
+        #[cfg(target_os = "android")]
+        mobile_viewport,
+        #[cfg(target_os = "android")]
+        text_input: None,
+    };
+    ctx.refresh_monitor_period();
+
     Ok(BuiltGpu {
-        ctx: Ctx {
-            device,
-            queue,
-            surface_format,
-            dt: 0.0,
-            elapsed: 0.0,
-            frame_index: 0,
-            focused,
-            target: CtxTarget::Window(WindowTarget {
-                window,
-                surface: Some(surface),
-                surface_config,
-                proxy,
-                surface_dirty: false,
-            }),
-            active_event_loop: None,
-            exit: false,
-            alpha: 1.0,
-            #[cfg(target_os = "android")]
-            files_dir,
-            #[cfg(target_os = "android")]
-            mobile_viewport,
-            #[cfg(target_os = "android")]
-            text_input: None,
-        },
+        ctx,
         #[cfg(target_os = "android")]
         instance,
         #[cfg(target_os = "android")]
@@ -270,6 +276,7 @@ struct State<G> {
     accumulator: f32,
     shown: bool,
     minimized: bool,
+    was_idle: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -301,6 +308,7 @@ impl<G: ChadApp> State<G> {
             wt.surface_dirty = false;
         }
         self.last = Instant::now();
+        self.was_idle = true;
         self.ctx.dt = 0.0;
         self.ctx.elapsed = (self.last - self.start).as_secs_f32();
         self.ctx.focused = window.has_focus();
@@ -365,6 +373,7 @@ impl<G: ChadApp> Runner<G> {
                     accumulator: 0.0,
                     shown: cfg!(any(target_arch = "wasm32", target_os = "android")),
                     minimized: false,
+                    was_idle: true,
                 });
                 let state = self.state.as_mut().unwrap();
                 #[cfg(target_os = "android")]
@@ -407,9 +416,26 @@ impl<G: ChadApp> Runner<G> {
         event_loop.exit();
     }
 
-    fn advance(state: &mut State<G>, cfg: &Config, event_loop: &dyn ActiveEventLoop) {
+    fn advance(
+        state: &mut State<G>,
+        cfg: &Config,
+        event_loop: &dyn ActiveEventLoop,
+        presented: bool,
+    ) {
         let now = Instant::now();
-        let real_dt = (now - state.last).as_secs_f32().min(cfg.max_dt);
+        let raw_dt = (now - state.last).as_secs_f32();
+        let vsync = matches!(
+            state.ctx.window_target().surface_config.present_mode,
+            wgpu::PresentMode::AutoVsync | wgpu::PresentMode::Fifo | wgpu::PresentMode::FifoRelaxed
+        );
+        let real_dt = pace_dt(
+            raw_dt,
+            cfg.max_dt,
+            matches!(cfg.redraw, RedrawMode::OnDemand),
+            state.was_idle,
+            vsync && presented,
+            state.ctx.known_refresh_period(),
+        );
         state.last = now;
         state.ctx.elapsed = (now - state.start).as_secs_f32();
         state.ctx.with_event_loop(event_loop, |ctx| {
@@ -506,7 +532,8 @@ impl<G: ChadApp> Runner<G> {
         let tick_start = Instant::now();
         #[cfg(target_os = "android")]
         state.refresh_mobile_viewport();
-        Self::advance(state, cfg, event_loop);
+        let _ = state.ctx.take_redraw_requested();
+        Self::advance(state, cfg, event_loop, acquired.is_some());
         if state.ctx.exit {
             drop(acquired);
             return Ok(());
@@ -556,6 +583,7 @@ impl<G: ChadApp> Runner<G> {
         {
             state.ctx.request_redraw();
         }
+        state.was_idle = !state.ctx.take_redraw_requested();
         Ok(())
     }
 }
@@ -697,6 +725,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
                 return;
             };
             drop(surface);
+            state.was_idle = true;
             state.ctx.elapsed = (Instant::now() - state.start).as_secs_f32();
             state.ctx.dt = 0.0;
             state.ctx.focused = false;
@@ -749,6 +778,9 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
                     state.refresh_mobile_viewport();
                     state.ctx.request_redraw();
                 }
+            }
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                state.ctx.refresh_monitor_period();
             }
             WindowEvent::RedrawRequested => {
                 let wt = state.ctx.window_target();
@@ -853,7 +885,7 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
         {
             let Some(state) = &mut self.state else { return };
             if state.minimized && self.config.update_while_minimized {
-                Self::advance(state, &self.config, event_loop);
+                Self::advance(state, &self.config, event_loop, false);
                 if state.ctx.exit {
                     event_loop.exit();
                     return;
@@ -869,5 +901,76 @@ impl<G: ChadApp + 'static> ApplicationHandler for Runner<G> {
             }
         }
         event_loop.set_control_flow(ControlFlow::Wait);
+    }
+}
+
+pub(crate) fn pace_dt(
+    raw_dt: f32,
+    max_dt: f32,
+    on_demand: bool,
+    was_idle: bool,
+    vsync_presented: bool,
+    known_refresh_period: Option<f32>,
+) -> f32 {
+    if on_demand && was_idle {
+        return known_refresh_period.unwrap_or(1.0 / 60.0).min(max_dt);
+    }
+    if on_demand
+        && vsync_presented
+        && let Some(period) = known_refresh_period
+    {
+        return raw_dt.max(period).min(max_dt);
+    }
+    raw_dt.clamp(0.0, max_dt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pace_dt;
+    use crate::{Config, WheelScroll};
+
+    #[test]
+    fn default_config_is_double_buffered() {
+        assert_eq!(Config::default().desired_maximum_frame_latency, 1);
+    }
+
+    #[test]
+    fn on_demand_vsync_scroll_is_monotonic_across_all_vsync_phases() {
+        for hz in [60.0f32, 144.0] {
+            let period = 1.0 / hz;
+            for phase_frac in [0.05f32, 0.45, 0.78, 0.95] {
+                let mut wheel = WheelScroll::default();
+                let mut value = wheel.scroll(0.0, 5000.0, 144.0, false);
+                assert_eq!(value, 0.0);
+
+                // Frame 1 wakes from a 2s idle pause; Frame 2 unblocks at VSync #1 after (1 - phase) * period.
+                let mut deltas = Vec::new();
+                let mut was_idle = true;
+                for frame in 0..10 {
+                    let raw_dt = if frame == 0 {
+                        2.0
+                    } else if frame == 1 {
+                        (1.0 - phase_frac) * period
+                    } else {
+                        period
+                    };
+                    let dt = pace_dt(raw_dt, 0.1, true, was_idle, true, Some(period));
+                    was_idle = false;
+                    let next = wheel.advance(value, 5000.0, dt, 1.0);
+                    deltas.push(next - value);
+                    value = next;
+                    if !wheel.active() {
+                        break;
+                    }
+                }
+                assert!(deltas[0] > 10.0, "frame 1 must move immediately on VSync #1");
+                for pair in deltas.windows(2) {
+                    assert!(
+                        pair[0] >= pair[1] - 0.01,
+                        "expected strictly non-increasing velocity curve at {hz}Hz phase={phase_frac}, got {deltas:?}"
+                    );
+                }
+            }
+        }
     }
 }
